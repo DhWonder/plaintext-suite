@@ -30,7 +30,7 @@ hands you, so it is deliberately forgiving.
 | Formats | classic pcap, both byte orders, microsecond and nanosecond stamps; **pcapng**, which is what Wireshark saves by default |
 | Compression | gzip, transparently (`.pcap.gz`, `.pcapng.gz`) |
 | Addresses | IPv4 and IPv6, including fragments and extension headers |
-| Link types | Ethernet (with VLAN and MPLS), raw IP, Linux cooked capture v1 and v2, BSD and OpenBSD loopback, PPP |
+| Link types | Ethernet (with VLAN and MPLS), raw IP, Linux cooked capture v1 and v2 (with VLAN), BSD and OpenBSD loopback, PPP, PPPoE |
 | Damaged files | reads what is there, notices the file was cut short, and says so |
 
 When it cannot use a frame it does not quietly drop it. It counts why, so instead of
@@ -60,7 +60,8 @@ packets is a privileged thing to be able to do.
 
 ```
 sudo python3 traffic_analyzer.py live eth0
-sudo python3 traffic_analyzer.py live any --seconds 300 --save --log /var/log/traffic-analyzer.log
+sudo python3 traffic_analyzer.py live any --seconds 300 --save --log /var/log/traffic-analyzer.log --jsonl /var/log/traffic-analyzer.jsonl
+python3 traffic_analyzer.py replay samples/attack.pcap --log /var/log/traffic-analyzer.log
 ```
 
 **Open the browser view**, which shows the past and the present in the same page.
@@ -351,9 +352,50 @@ tests/
   test_reputation.py        proves the VirusTotal lookups behave, offline
   test_packets.py           proves the filters and the dissector tell the truth
   test_pages.py             proves every browser page a tool looks for is there
+  test_analyse.py           proves private/region/network helpers behave
+  test_cli_and_siem.py      proves CLI parsing, detection rules, replay, and SIEM logs
+  test_beacon_and_export.py proves beacon detection agrees in Python and the browser, and the export helpers
 make_sample_attack.py       builds the synthetic attack used in the demo
 samples/attack.pcap         that attack, ready to run
 ```
+
+---
+
+## Exporting from the browser
+
+The Sources view has a small **Export** row:
+
+| | |
+|---|---|
+| **CSV** | the hostile addresses, or whatever the current search and level filter shows, with ip, level, score, rule, packets, bytes, rate, protocol, top_dport, region and reasons |
+| **JSON** | the full analysis summary plus every hostile address |
+| **Blocklist** | ufw or iptables commands (ip6tables for IPv6) that block the hostile addresses, with a Copy button |
+
+The blocklist only includes hostile (critical or high) addresses that are valid
+public IPs. Private, loopback, link-local, multicast and malformed addresses are left
+out, and the panel says how many were skipped, so nobody blocks their own network by
+accident. Review the list before applying it.
+
+## Periodic beaconing
+
+An address that checks in with the same target and port at regular intervals, at least
+6 check-ins over at least 30 seconds, at least 3 seconds apart, with low jitter, is
+scored high and named C2.BEACON.PERIODIC, for example "checked in to port 443 every
+~10.0s with low jitter (30 times), consistent with automated beaconing". The browser
+and the command line use the same test. Only the most recent check-in times are kept
+per address, so memory stays bounded on very large captures.
+
+## Running live capture as a service
+
+deploy/traffic-analyzer.service runs live capture all the time and appends alerts to
+the log Promtail ships to Loki. It runs as a dedicated traffic-analyzer user with only CAP_NET_RAW and
+CAP_NET_ADMIN, and restarts itself if it stops.
+
+    sudo cp deploy/traffic-analyzer.service /etc/systemd/system/traffic-analyzer.service
+    sudo systemctl daemon-reload && sudo systemctl enable --now traffic-analyzer
+
+Check it with systemctl status traffic-analyzer and
+tail -f /opt/anglerfish-siem/logs/traffic-analyzer.log.
 
 ---
 

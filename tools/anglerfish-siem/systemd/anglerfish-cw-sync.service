@@ -1,0 +1,11 @@
+[Unit]
+Description=Anglerfish CloudWatch incremental sync into Grafana/Loki JSONL
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/anglerfish-siem
+# Optional: Environment=AWS_PROFILE=your-profile
+# Environment=CW_GROUP=/anglerfish/sessions
+Environment=AWS_REGION=us-east-1
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=/usr/bin/python3 %h/anglerfish-siem/tail-cloudwatch.py

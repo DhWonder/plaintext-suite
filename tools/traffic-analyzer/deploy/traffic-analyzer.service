@@ -1,0 +1,45 @@
+[Unit]
+Description=traffic-analyzer live capture, alerts appended for Promtail/Loki
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=traffic-analyzer
+Group=traffic-analyzer
+WorkingDirectory=/opt/plaintext-suite/tools/traffic-analyzer
+ExecStartPre=/usr/bin/mkdir -p /opt/anglerfish-siem/logs
+ExecStart=/usr/bin/python3 /opt/plaintext-suite/tools/traffic-analyzer/traffic_analyzer.py live any --log /opt/anglerfish-siem/logs/traffic-analyzer.log
+Restart=on-failure
+RestartSec=5
+KillSignal=SIGTERM
+TimeoutStopSec=15
+
+# Only the rights a packet capture needs, nothing else.
+CapabilityBoundingSet=CAP_NET_RAW CAP_NET_ADMIN
+AmbientCapabilities=CAP_NET_RAW CAP_NET_ADMIN
+NoNewPrivileges=yes
+
+# Filesystem and kernel hardening.
+ProtectSystem=strict
+ReadWritePaths=/opt/anglerfish-siem/logs /opt/traffic-analyzer-state
+ProtectHome=read-only
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+RestrictAddressFamilies=AF_PACKET AF_INET AF_INET6 AF_UNIX AF_NETLINK
+UMask=0022
+
+[Install]
+WantedBy=multi-user.target
+

@@ -1,0 +1,132 @@
+# Tails enriched Anglerfish JSONL under ./logs
+# LOW-cardinality labels only: job, stream, event/service/kind, actor_class, intent, network.
+# Never label src_ip / peer_ip / user_agent / path — query with LogQL | json instead.
+server:
+  http_listen_port: 9080
+  grpc_listen_port: 0
+
+positions:
+  filename: /tmp/positions.yaml
+
+clients:
+  - url: http://loki:3100/loki/api/v1/push
+
+scrape_configs:
+  - job_name: anglerfish-events
+    static_configs:
+      - targets: [localhost]
+        labels:
+          job: anglerfish
+          stream: events
+          __path__: /var/log/anglerfish/events.jsonl
+    pipeline_stages:
+      - match:
+          selector: '{stream="events"}'
+          stages:
+            - json:
+                expressions:
+                  ts: ts
+                  event: event
+                  service: service
+                  src_ip: src_ip
+                  dst_port: dst_port
+                  auth_ok: auth_ok
+                  host: host
+                  actor_class: actor_class
+                  intent: intent
+                  network: network
+            - labels:
+                event:
+                service:
+                actor_class:
+                intent:
+                network:
+            - timestamp:
+                source: ts
+                format: Unix
+                action_on_failure: fudge
+
+  - job_name: anglerfish-reveals
+    static_configs:
+      - targets: [localhost]
+        labels:
+          job: anglerfish
+          stream: reveals
+          __path__: /var/log/anglerfish/reveals.jsonl
+    pipeline_stages:
+      - json:
+          expressions:
+            kind: kind
+            at: at
+            peer_ip: peer_ip
+            via: via
+            actor_class: actor_class
+            intent: intent
+            network: network
+      - labels:
+          kind:
+          actor_class:
+          intent:
+          network:
+      - timestamp:
+          source: at
+          format: Unix
+          action_on_failure: fudge
+
+  - job_name: anglerfish-sessions
+    static_configs:
+      - targets: [localhost]
+        labels:
+          job: anglerfish
+          stream: sessions
+          __path__: /var/log/anglerfish/sessions.jsonl
+    pipeline_stages:
+      - match:
+          # Skip raw / tagged / sample companions; only the installed *.jsonl names
+          # are written by enrich.py. Glob already limits to sessions*.jsonl —
+          # exclude *.raw / *.tagged / *.sample via filename regex.
+          selector: '{stream="sessions"}'
+          stages:
+            - json:
+                expressions:
+                  started: started
+                  protocol: protocol
+                  service: service
+                  peer_ip: peer_ip
+                  local_port: local_port
+                  auth_ok: auth_ok
+                  actor_class: actor_class
+                  intent: intent
+                  network: network
+            - labels:
+                service:
+                protocol:
+                actor_class:
+                intent:
+                network:
+            - timestamp:
+                source: started
+                format: Unix
+                action_on_failure: fudge
+
+  # traffic-analyzer live alert log (plain text, written by `live ... --log`
+). Line format:
+  #   2026-12-21 22:30:00  CRITICAL FLOOD.TCP.SYN   203.0.113.7   opened 812 connections ...
+  # LOW-cardinality labels only: level, rule. ip stays in the line (query with regexp).
+  - job_name: traffic-analyzer
+    static_configs:
+      - targets: [localhost]
+        labels:
+          job: traffic-analyzer
+          __path__: /var/log/anglerfish/traffic-analyzer.log
+    pipeline_stages:
+      - regex:
+          expression: '^(?P<logged_at>\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})\s+(?:(?P<level>CRITICAL|HIGH|WATCH|NORMAL)\s+(?P<rule>[A-Z0-9._-]+)\s+(?P<ip>\S+)\s+(?P<message>.*))?.*$'
+      - labels:
+          level:
+          rule:
+      - timestamp:
+          source: logged_at
+          format: '2006-01-02 15:04:05'
+          location: Asia/Jerusalem
+          action_on_failure: skip

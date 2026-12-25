@@ -16,7 +16,10 @@ is what you can hand to somebody, grep on a broken machine, or keep as
 evidence. If the database is ever lost the log still tells the story.
 """
 
+import json
 import os
+import signal
+import sys
 import threading
 import time
 from collections import Counter, deque
@@ -34,7 +37,8 @@ class LiveMonitor(object):
     def __init__(self, interface="any", store=None, log_path=None,
                  label=None, note="", include_loopback=False, find_public=True,
                  keep_packets=False,
-                 notifier=None):
+                 notifier=None, jsonl_path=None,
+                 alert_repeat=ALERT_REPEAT_SECONDS, include_docker=False):
         self.interface = interface or "any"
         self.store = store
         # Optional, and off unless asked for: somebody to email when a source
@@ -43,6 +47,8 @@ class LiveMonitor(object):
         self.label = label or ("live: " + self.interface)
         self.note = note
         self.log_path = log_path
+        self.jsonl_path = jsonl_path
+        self.alert_repeat = max(0, int(alert_repeat))
         # Who this machine is. Without it the tool cannot tell your own
         # downloads apart from somebody sending traffic at you, and it ends up
         # calling your own laptop an attacker.
@@ -53,9 +59,13 @@ class LiveMonitor(object):
         self.packet_log = packets.PacketLog(live=True) if keep_packets else None
         self.public_ip = capture.public_address() if find_public else ""
 
+        # On "any" the kernel hands us every interface, Docker bridges and
+        # veths included. Container to container chatter there is left out
+        # unless asked for, so Grafana/Loki polling never becomes an alert.
         self.analyzer = analyse.Analyzer(
             local_ips=self.local_ips, mode="live",
-            drop_loopback=not include_loopback)
+            drop_loopback=not include_loopback,
+            drop_docker_internal=(self.interface in ("any", "") and not include_docker))
         self.analyzer.origin = self.label
         self.session_id = None
 
@@ -80,6 +90,8 @@ class LiveMonitor(object):
         self.frames_skipped = 0
 
         self._lock = threading.Lock()
+        self._log_lock = threading.Lock()
+        self._log_error_reported = False
         self._thread = None
 
     # ------------------------------------------------------------------
@@ -118,6 +130,7 @@ class LiveMonitor(object):
         buffer = bytearray(65535)
         view = memoryview(buffer)
         last_flush = time.time()
+        prev_sigterm = self._install_sigterm()
 
         try:
             while not self.stopping:
@@ -126,12 +139,15 @@ class LiveMonitor(object):
                     break
 
                 try:
-                    length = sock.recv_into(buffer, 65535)
+                    length, addr = sock.recvfrom_into(buffer, 65535)
                 except OSError:
                     length = 0
+                    addr = None
 
                 if length:
-                    packet = capture.parse_frame(view, 0, length, capture.LINK_ETHERNET, stats)
+                    hatype = addr[2] if isinstance(addr, tuple) and len(addr) >= 3 else 1
+                    link_type = capture.link_type_for_hatype(hatype)
+                    packet = capture.parse_frame(view, 0, length, link_type, stats)
                     if packet is not None:
                         timestamp = time.time()
                         packet["ts"] = timestamp
@@ -148,10 +164,11 @@ class LiveMonitor(object):
                                 if self.packet_log is not None:
                                     self.packet_log.add(
                                         packet, caplen=length,
-                                        link=capture.LINK_ETHERNET,
+                                        link=link_type,
                                         raw=bytes(view[:min(length, packets.LIVE_SNAP)]))
                     else:
-                        self.frames_skipped += 1
+                        with self._lock:
+                            self.frames_skipped += 1
 
                 now = time.time()
                 # Keep the clock moving even when nothing is arriving, so a
@@ -167,6 +184,7 @@ class LiveMonitor(object):
         except KeyboardInterrupt:
             pass
         finally:
+            self._restore_sigterm(prev_sigterm)
             try:
                 sock.close()
             except OSError:
@@ -174,6 +192,70 @@ class LiveMonitor(object):
             self.flush(final=True)
             self.running = False
             self._log("stopped after %s packets" % "{:,}".format(self.packets_seen))
+
+    def _install_sigterm(self):
+        if threading.current_thread() is not threading.main_thread():
+            return None
+        if not hasattr(signal, "SIGTERM"):
+            return None
+        try:
+            prev = signal.getsignal(signal.SIGTERM)
+            signal.signal(signal.SIGTERM, lambda _signum, _frame: self.stop())
+            return prev
+        except (ValueError, OSError):
+            return None
+
+    def _restore_sigterm(self, prev):
+        if prev is None:
+            return
+        try:
+            signal.signal(signal.SIGTERM, prev)
+        except (ValueError, OSError):
+            pass
+
+    def replay_file(self, path, realtime=False):
+        """Replay a capture file through the same live alert and logging pipeline.
+
+        No root privileges required. Writes alerts to the same --log / --jsonl
+        files and optional SQLite store as live capture.
+        """
+        self.running = True
+        self.started = time.time()
+        stats = capture.ReadStats()
+
+        if self.store is not None:
+            self.session_id = self.store.start_session(self.label, "replay", self.note)
+        self._log("replay started from %s" % path)
+
+        first_ts = None
+        wall0 = time.time()
+        prev_sigterm = self._install_sigterm()
+        try:
+            for packet in capture.read_packets(path, stats):
+                if self.stopping:
+                    break
+                if realtime:
+                    if first_ts is None:
+                        first_ts = packet["ts"]
+                    delay = (packet["ts"] - first_ts) - (time.time() - wall0)
+                    if delay > 0:
+                        time.sleep(min(delay, 1.0))
+                ts = packet["ts"]
+                with self._lock:
+                    before = self.analyzer.total_packets
+                    self.analyzer.ingest(ts, packet)
+                    if self.analyzer.total_packets > before:
+                        self._roll(time.time(), packet)
+                        self.packets_seen += 1
+        except KeyboardInterrupt:
+            pass
+        finally:
+            self._restore_sigterm(prev_sigterm)
+            self.analyzer.names = stats.names
+            summary = self.flush(final=True)
+            self.running = False
+            self._log("replay stopped after %s packets" % "{:,}".format(self.packets_seen))
+        return summary, stats
 
     # ------------------------------------------------------------------
     def _roll(self, timestamp, packet):
@@ -241,7 +323,7 @@ class LiveMonitor(object):
             if row["level"] not in ("critical", "high"):
                 continue
             last = self.announced.get(row["ip"], 0)
-            if now - last < ALERT_REPEAT_SECONDS:
+            if now - last < self.alert_repeat:
                 continue
             self.announced[row["ip"]] = now
             rule, message = analyse.rule_for(row)
@@ -252,6 +334,19 @@ class LiveMonitor(object):
             })
             self._log("%-8s %-24s %-39s %s"
                       % (row["level"].upper(), rule, row["ip"], message))
+            self._log_jsonl({
+                "ts": round(now, 3),
+                "logged_at": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(now)),
+                "level": row["level"].upper(),
+                "rule": rule,
+                "ip": row["ip"],
+                "message": message,
+                "packets": row["packets"],
+                "bytes": row["bytes"],
+                "rate": row["rate"],
+                "score": row["score"],
+                "source": self.label,
+            })
 
         if fresh and self.notifier is not None:
             self._notify(fresh)
@@ -350,14 +445,78 @@ class LiveMonitor(object):
         if not self.log_path:
             return
         line = "%s  %s\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), message)
-        try:
-            folder = os.path.dirname(os.path.abspath(self.log_path))
-            if folder and not os.path.isdir(folder):
-                os.makedirs(folder)
-            with open(self.log_path, "a", encoding="utf-8") as fh:
-                fh.write(line)
-        except OSError:
-            pass
+        with self._log_lock:
+            try:
+                folder = os.path.dirname(os.path.abspath(self.log_path))
+                if folder and not os.path.isdir(folder):
+                    os.makedirs(folder, exist_ok=True)
+                with open(self.log_path, "a", encoding="utf-8") as fh:
+                    fh.write(line)
+            except OSError as exc:
+                if not self._log_error_reported:
+                    self._log_error_reported = True
+                    sys.stderr.write("traffic-analyzer: could not write log %s: %s\n"
+                                     % (self.log_path, exc))
+
+    def _log_jsonl(self, record):
+        if not self.jsonl_path:
+            return
+        line = json.dumps(record, sort_keys=True) + "\n"
+        with self._log_lock:
+            try:
+                folder = os.path.dirname(os.path.abspath(self.jsonl_path))
+                if folder and not os.path.isdir(folder):
+                    os.makedirs(folder, exist_ok=True)
+                with open(self.jsonl_path, "a", encoding="utf-8") as fh:
+                    fh.write(line)
+            except OSError as exc:
+                if not self._log_error_reported:
+                    self._log_error_reported = True
+                    sys.stderr.write("traffic-analyzer: could not write jsonl %s: %s\n"
+                                     % (self.jsonl_path, exc))
+
+
+def write_alert_log(rows, log_path=None, jsonl_path=None, source_label=""):
+    """Append hostile rows from a file analysis in the exact Promtail/Loki format."""
+    if not log_path and not jsonl_path:
+        return 0
+    now = time.time()
+    stamp = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(now))
+    plain_lines = []
+    json_lines = []
+    for row in rows:
+        if row["level"] not in ("critical", "high"):
+            continue
+        rule, message = analyse.rule_for(row)
+        plain_lines.append("%s  %-8s %-24s %-39s %s\n"
+                           % (stamp, row["level"].upper(), rule, row["ip"], message))
+        if jsonl_path:
+            json_lines.append(json.dumps({
+                "ts": round(now, 3),
+                "logged_at": stamp,
+                "level": row["level"].upper(),
+                "rule": rule,
+                "ip": row["ip"],
+                "message": message,
+                "packets": row["packets"],
+                "bytes": row["bytes"],
+                "rate": row["rate"],
+                "score": row["score"],
+                "source": source_label,
+            }, sort_keys=True) + "\n")
+    if log_path and plain_lines:
+        folder = os.path.dirname(os.path.abspath(log_path))
+        if folder and not os.path.isdir(folder):
+            os.makedirs(folder, exist_ok=True)
+        with open(log_path, "a", encoding="utf-8") as fh:
+            fh.writelines(plain_lines)
+    if jsonl_path and json_lines:
+        folder = os.path.dirname(os.path.abspath(jsonl_path))
+        if folder and not os.path.isdir(folder):
+            os.makedirs(folder, exist_ok=True)
+        with open(jsonl_path, "a", encoding="utf-8") as fh:
+            fh.writelines(json_lines)
+    return len(plain_lines)
 
 
 # ---------------------------------------------------------------------------
@@ -366,9 +525,11 @@ class LiveMonitor(object):
 # level, nothing that breaks on a strange terminal.
 # ---------------------------------------------------------------------------
 def run_terminal(interface, seconds, store=None, log_path=None, refresh=2.0,
-                 notifier=None):
+                 notifier=None, jsonl_path=None,
+                 alert_repeat=ALERT_REPEAT_SECONDS):
     monitor = LiveMonitor(interface, store=store, log_path=log_path,
-                          notifier=notifier)
+                          notifier=notifier, jsonl_path=jsonl_path,
+                          alert_repeat=alert_repeat)
     last_draw = [0.0]
 
     def tick(mon):
@@ -394,7 +555,9 @@ def run_terminal(interface, seconds, store=None, log_path=None, refresh=2.0,
 def _draw(monitor):
     snapshot = monitor.snapshot(top_n=10)
     summary = snapshot["summary"]
-    os.system("clear" if os.name != "nt" else "cls")
+    if sys.stdout.isatty():
+        sys.stdout.write("\x1b[2J\x1b[H")
+        sys.stdout.flush()
     print("traffic-analyzer, live on %s. %0.0f seconds, %s packets, %d sources, %s now per second."
           % (monitor.interface, snapshot["elapsed"],
              "{:,}".format(summary["total_packets"]), summary["sources_total"],

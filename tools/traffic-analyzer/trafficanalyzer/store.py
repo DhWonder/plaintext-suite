@@ -132,6 +132,16 @@ CREATE INDEX IF NOT EXISTS alert_by_time   ON alert  (session_id, at DESC);
 DEFAULT_PATH = os.path.expanduser("~/.traffic-analyzer/history.db")
 
 
+def _ip_sort_key(ip):
+    """Sortable text key: version, then zero padded numeric address."""
+    import ipaddress
+    try:
+        addr = ipaddress.ip_address(ip or "")
+    except ValueError:
+        return "9" + (ip or "")
+    return "%d%039d" % (addr.version, int(addr))
+
+
 class Store(object):
     def __init__(self, path=DEFAULT_PATH):
         self.path = path
@@ -140,7 +150,9 @@ class Store(object):
             os.makedirs(folder)
         self.db = sqlite3.connect(path, timeout=20.0, check_same_thread=False)
         self.db.row_factory = sqlite3.Row
+        self.db.create_function("ip_sort_key", 1, _ip_sort_key)
         self.db.executescript(SCHEMA)
+        self._ensure_columns()
         self.db.commit()
 
     def close(self):
@@ -149,6 +161,34 @@ class Store(object):
     # ------------------------------------------------------------------
     # Sessions
     # ------------------------------------------------------------------
+    def replace_named_session(self, label, kind, note=""):
+        """A session with this label and kind, emptied if it already exists.
+
+        Used by the SIEM connector so re-running it refreshes one session
+        instead of piling up copies.
+        """
+        row = self.db.execute("SELECT id FROM session WHERE label=? AND kind=? ORDER BY id LIMIT 1",
+                              (label, kind)).fetchone()
+        if row is None:
+            return self.start_session(label, kind, note)
+        sid = row[0]
+        for table in ("source", "bucket", "alert"):
+            self.db.execute("DELETE FROM %s WHERE session_id=?" % table, (sid,))
+        self.db.execute("UPDATE session SET running=1, note=? WHERE id=?", (note, sid))
+        self.db.commit()
+        return sid
+
+    def delete_sessions_matching(self, patterns):
+        """Delete saved sessions whose label matches any LIKE pattern."""
+        ids = []
+        for pattern in patterns:
+            ids.extend(r[0] for r in self.db.execute(
+                "SELECT id FROM session WHERE label LIKE ?", (pattern,)))
+        ids = sorted(set(ids))
+        for sid in ids:
+            self.delete_session(sid)
+        return ids
+
     def start_session(self, label, kind, note=""):
         cursor = self.db.execute(
             "INSERT INTO session (label, kind, note, created_at, running) VALUES (?,?,?,?,?)",
@@ -175,6 +215,14 @@ class Store(object):
              summary.get("total_packets", 0), summary.get("total_bytes", 0),
              summary.get("sources_total", 0), summary.get("hostile_sources", 0),
              json.dumps(summary), session_id))
+        self.db.commit()
+
+    def _ensure_columns(self):
+        """Add zone, direction and rule columns to older databases."""
+        have = set(r[1] for r in self.db.execute("PRAGMA table_info(source)"))
+        for column in ("zone", "direction", "rule"):
+            if column not in have:
+                self.db.execute("ALTER TABLE source ADD COLUMN %s TEXT DEFAULT ''" % column)
         self.db.commit()
 
     def sessions(self, limit=100):
@@ -215,6 +263,12 @@ class Store(object):
 
         payload = []
         for row in rows:
+            if not row.get("rule") and "level" in row:
+                try:
+                    from . import analyse
+                    row = dict(row, rule=analyse.rule_for(row)[0])
+                except Exception:
+                    pass
             detail = ""
             if analyzer is not None and row["ip"] in with_detail:
                 found = analyzer.detail(row["ip"])
@@ -226,28 +280,33 @@ class Store(object):
                 row["top_sport"], row.get("ports_touched", 0), row["region"],
                 row["network"], row["fingerprint"], row.get("hostname", ""),
                 row.get("family", 4), row.get("first"), row.get("last"),
-                row.get("syn", 0), row.get("ack", 0), detail))
+                row.get("syn", 0), row.get("ack", 0), detail,
+                row.get("zone", ""), row.get("direction", ""), row.get("rule", "")))
 
         self.db.executemany(
             """INSERT OR REPLACE INTO source
                (session_id, ip, level, score, packets, bytes, rate, protocol,
                 top_dport, top_sport, ports_touched, region, network, fingerprint,
-                hostname, family, first_seen, last_seen, syn, ack, detail)
-               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""", payload)
+                hostname, family, first_seen, last_seen, syn, ack, detail,
+                zone, direction, rule)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""", payload)
         self.db.commit()
 
     def sources(self, session_id, offset=0, limit=100, order="score",
-                level=None, query=None, network=None, fingerprint=None):
+                level=None, query=None, network=None, fingerprint=None,
+                zone=None, rule=None):
         """A page of sources, filtered and sorted the way the table asks."""
         columns = {
             "score": "score DESC, packets DESC",
             "packets": "packets DESC",
             "bytes": "bytes DESC",
             "rate": "rate DESC",
-            "ip": "ip ASC",
+            "ip": "ip_sort_key(ip) ASC",
             "first": "first_seen ASC",
             "last": "last_seen DESC",
             "ports": "ports_touched DESC",
+            "zone": "zone ASC, score DESC",
+            "rule": "rule ASC, score DESC",
         }
         order_by = columns.get(order, columns["score"])
 
@@ -262,6 +321,13 @@ class Store(object):
         if fingerprint:
             where.append("fingerprint=?")
             params.append(fingerprint)
+        if zone and zone != "all":
+            where.append("zone=?")
+            params.append(zone)
+        if rule and rule != "all":
+            where.append("(rule=? OR detail LIKE ?)")
+            params.append(rule)
+            params.append('%"' + rule.replace("%", "").replace("_", "\\_") + '"%')
         if query:
             where.append("(ip LIKE ? OR hostname LIKE ? OR region LIKE ? OR network LIKE ?)")
             like = "%" + query + "%"
@@ -273,7 +339,8 @@ class Store(object):
         rows = self.db.execute(
             """SELECT ip, level, score, packets, bytes, rate, protocol, top_dport,
                       top_sport, ports_touched, region, network, fingerprint,
-                      hostname, family, first_seen, last_seen, syn, ack
+                      hostname, family, first_seen, last_seen, syn, ack,
+                      zone, direction, rule
                FROM source WHERE """ + clause + " ORDER BY " + order_by + " LIMIT ? OFFSET ?",
             params + [limit, offset]).fetchall()
         return {"total": total, "rows": [dict(r) for r in rows]}

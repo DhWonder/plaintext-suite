@@ -214,6 +214,12 @@ var state = { rows: [], selected: null, detail: null, start: 0, limit: 200, offs
 // the other views link in with arrives in the URL.
 var params = new URLSearchParams(location.search);
 if (params.get("filter")) { $("filter").value = params.get("filter"); }
+// Which saved capture to browse, passed on by the Packets tab of the main view.
+var sessionParam = params.get("session") || "";
+function withSession(url){
+  if (!sessionParam) return url;
+  return url + (url.indexOf("?") >= 0 ? "&" : "?") + "session=" + encodeURIComponent(sessionParam);
+}
 
 var SUGGESTIONS = [
   "tcp.flags.syn == 1 && tcp.flags.ack == 0",
@@ -263,7 +269,7 @@ function load(){
             "&filter=" + encodeURIComponent(text);
   $("listEmpty").style.display = "block";
   $("listEmpty").textContent = "Filtering...";
-  fetch(url).then(function(r){ return r.json(); }).then(function(res){
+  fetch(withSession(url)).then(function(r){ return r.json(); }).then(function(res){
     if (res.error && res.bad_filter){
       $("filter").className = "bad";
       $("reading").className = "reading err";
@@ -349,7 +355,7 @@ function select(n){
   Array.prototype.forEach.call($("rows").querySelectorAll("tr"), function(tr){
     tr.classList.toggle("sel", parseInt(tr.getAttribute("data-n"), 10) === n);
   });
-  fetch("/api/packet/" + n).then(function(r){ return r.json(); }).then(function(res){
+  fetch(withSession("/api/packet/" + n)).then(function(r){ return r.json(); }).then(function(res){
     if (res.error){ $("detail").innerHTML = '<div class="empty">' + esc(res.error) + "</div>"; return; }
     state.detail = res;
     drawDetail(res);
@@ -453,7 +459,7 @@ function drawBytes(res, highlight){
 
 // ---- follow a conversation ----------------------------------------------
 function followStream(n){
-  fetch("/api/packet/" + n + "/stream").then(function(r){ return r.json(); }).then(function(res){
+  fetch(withSession("/api/packet/" + n + "/stream")).then(function(r){ return r.json(); }).then(function(res){
     if (res.error){ return; }
     var c = res.conversation;
     $("sheetTitle").textContent = "Conversation " + res.stream;
@@ -505,11 +511,18 @@ document.addEventListener("keydown", function(e){
   if (e.key === "Escape") closeSheet();
 });
 
-fetch("/api/packets?limit=1").then(function(r){ return r.json(); }).then(function(res){
+fetch(withSession("/api/packets?limit=1")).then(function(r){ return r.json(); }).then(function(res){
   if (res.path){
     $("where").innerHTML = "reading <b>" + esc(res.path) + "</b>, " +
-      (res.total || 0).toLocaleString() + " packets";
+      (res.total || 0).toLocaleString() + " packets" +
+      (sessionParam ? ' &middot; <a href="/?session=' + encodeURIComponent(sessionParam) +
+        '" style="color:var(--cyan)">back to the analysis</a>' : ' &middot; <a href="/" style="color:var(--cyan)">back to the analysis</a>');
+  } else {
+    // Used to stay on "loading..." forever when nothing could be browsed.
+    $("where").textContent = res.error ? "nothing to browse" : "";
   }
+}).catch(function(){
+  $("where").textContent = "could not reach the tool";
 });
 
 drawChips();

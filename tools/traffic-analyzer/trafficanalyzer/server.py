@@ -82,6 +82,11 @@ class State(object):
         # a capture to browse, because keeping every packet is opt-in.
         self._packet_log = packet_log
         self.lock = threading.Lock()
+        # Packet logs rebuilt from saved file sessions, by session id. Opening a
+        # saved capture in the browser view used to leave the Packets tab saying
+        # nothing was loaded, because only "browse" ever kept the packets.
+        self._session_logs = {}
+        self._session_log_order = []
 
     @property
     def packet_log(self):
@@ -99,15 +104,171 @@ class State(object):
             return monitor.packet_log
         return None
 
+    def packet_log_for(self, session_id=None):
+        """The packets to browse, optionally for one saved session.
+
+        Returns (log, problem). A saved file session is re-read from its capture
+        file when that file can still be found, because the database keeps the
+        analysis but not the packets themselves.
+        """
+        if session_id in (None, ""):
+            log = self.packet_log
+            if log is not None:
+                return log, None
+            # Nothing browsed and nothing live: fall back to the newest saved
+            # file session whose capture is still on disk.
+            try:
+                sessions = self.store.sessions(limit=50)
+            except Exception:
+                sessions = []
+            for record in sessions:
+                if record.get("kind") == "file" and not record.get("running"):
+                    log, _problem = self._session_packet_log(record["id"])
+                    if log is not None:
+                        return log, None
+            return None, ("No capture is loaded for browsing. Start the tool with: "
+                          "python3 traffic_analyzer.py browse <capture>, or open a saved "
+                          "capture from the main view and use its Packets tab.")
+
+        try:
+            session_id = int(session_id)
+        except (TypeError, ValueError):
+            return None, "Session ids are numbers."
+
+        monitor = self.monitor
+        if (monitor is not None and getattr(monitor, "packet_log", None) is not None
+                and monitor.session_id == session_id):
+            return monitor.packet_log, None
+        record = self.store.session(session_id)
+        if record is None:
+            return None, "No session %d." % session_id
+        if record.get("kind") != "file":
+            return None, ("Session %d was a live capture. Live packets are only kept while "
+                          "that capture is running." % session_id)
+        return self._session_packet_log(session_id, record)
+
+    def _session_packet_log(self, session_id, record=None):
+        from . import packets as packets_module
+
+        with self.lock:
+            cached = self._session_logs.get(session_id)
+        if cached is not None:
+            return cached, None
+        if record is None:
+            record = self.store.session(session_id)
+            if record is None:
+                return None, "No session %d." % session_id
+        path = self._find_capture(record.get("label") or "")
+        if not path:
+            return None, ("The capture file for session %d (%s) is no longer where the tool "
+                          "can find it, so its packets cannot be shown. Run: python3 "
+                          "traffic_analyzer.py browse <capture>"
+                          % (session_id, record.get("label") or "unnamed"))
+
+        log = packets_module.PacketLog(path=path)
+        stats = capture.ReadStats()
+        budget = packets_module.LIVE_BYTE_BUDGET
+        used = 0
+        try:
+            for packet in capture.read_packets(path, stats, keep_bytes=packets_module.LIVE_SNAP):
+                raw = packet.get("raw")
+                if raw is not None and used + len(raw) > budget:
+                    raw = None
+                elif raw is not None:
+                    used += len(raw)
+                log.add(packet, caplen=packet.get("caplen"), link=packet.get("link"), raw=raw)
+        except capture.CaptureError as exc:
+            return None, "Could not read %s: %s" % (os.path.basename(path), exc)
+        except OSError as exc:
+            return None, "Could not read %s: %s" % (os.path.basename(path), exc)
+        if not len(log):
+            return None, stats.explain() or "Nothing usable in that capture."
+
+        with self.lock:
+            self._session_logs[session_id] = log
+            self._session_log_order.append(session_id)
+            # Keep at most two rebuilt captures in memory.
+            while len(self._session_log_order) > 2:
+                old = self._session_log_order.pop(0)
+                self._session_logs.pop(old, None)
+        return log, None
+
+    def _find_capture(self, label):
+        """Where a saved file session's capture is, if it is still around."""
+        if not label:
+            return None
+        if os.path.isabs(label):
+            return label if os.path.isfile(label) else None
+        name = os.path.basename(label)
+        tool_root = os.path.abspath(os.path.join(HERE, ".."))
+        folders = [os.getcwd(), tool_root, os.path.join(tool_root, "samples"),
+                   os.path.dirname(os.path.abspath(self.db_path))]
+        for folder in folders:
+            candidate = os.path.join(folder, name)
+            if os.path.isfile(candidate):
+                return os.path.abspath(candidate)
+        return None
+
+    @staticmethod
+    def rule_from_detail(detail, ports_touched=None):
+        """The rule name for a saved address, rebuilt from its stored detail.
+
+        Saved sessions keep the drill down panel but not the rule, so the panel
+        for a saved capture was missing the "rule matched" box that the same
+        address shows when the capture is opened in the browser.
+        """
+        if not detail:
+            return None
+        siem = detail.get("siem")
+        if siem:
+            rules = siem.get("rules") or []
+            if not rules:
+                return ["TRAFFIC.OBSERVED", "no Anglerfish rule matched this address"]
+            messages = detail.get("reasons") or []
+            return [rules[0], messages[0] if messages else "matched " + ", ".join(rules)]
+        flags = detail.get("flags") or {}
+        dports = detail.get("dports") or []
+        sports = detail.get("sports") or []
+        protocols = detail.get("protocols") or []
+
+        def first_key(items):
+            try:
+                return items[0][0] if items else None
+            except (TypeError, IndexError, KeyError):
+                return None
+
+        syn = flags.get("syn", 0) or 0
+        ack = flags.get("ack", 0) or 0
+        scan = detail.get("scan")
+        if scan is None:
+            scan = syn >= 15 and len(dports) >= 10 and ack < syn / 5.0
+        beacon = bool(detail.get("beacon"))
+        row = {
+            "beacon": beacon,
+            "beacon_interval": detail.get("beacon_interval"),
+            "beacon_checkins": detail.get("beacon_checkins", 0),
+            "scan": bool(scan),
+            "ports_touched": ports_touched if ports_touched is not None
+                             else detail.get("ports_touched", len(dports)),
+            "top_sport": first_key(sports),
+            "top_dport": first_key(dports),
+            "packets": detail.get("packets", 0) or 0,
+            "bytes": detail.get("bytes", 0) or 0,
+            "syn": syn,
+            "ack": ack,
+            "protocol": first_key(protocols),
+            "level": detail.get("level"),
+        }
+        return list(analyse.rule_for(row))
+
     # -- the packet browser ---------------------------------------------
-    def packet_page(self, filter_text="", offset=0, limit=200):
+    def packet_page(self, filter_text="", offset=0, limit=200, session_id=None):
         """A page of packets, after the filter has had its say."""
         from . import filters, packets as packets_module
 
-        log = self.packet_log
+        log, problem = self.packet_log_for(session_id)
         if log is None:
-            return {"error": "No capture is loaded for browsing. Start the tool with: "
-                             "python3 traffic_analyzer.py browse <capture>"}
+            return {"error": problem}
 
         try:
             match = filters.compile_filter(filter_text)
@@ -149,13 +310,13 @@ class State(object):
             "path": os.path.basename(log.path) if log.path else "live capture",
         }
 
-    def packet_detail(self, number):
+    def packet_detail(self, number, session_id=None):
         """One packet: its layers, its bytes, and what it is doing."""
         from . import packets as packets_module
 
-        log = self.packet_log
+        log, problem = self.packet_log_for(session_id)
         if log is None:
-            return {"error": "No capture is loaded for browsing."}
+            return {"error": problem}
         record = log.get(number)
         if record is None:
             return {"error": "There is no packet number %d in this capture." % number}
@@ -172,13 +333,13 @@ class State(object):
             "note": note,
         }
 
-    def packet_stream(self, number, limit=500):
+    def packet_stream(self, number, limit=500, session_id=None):
         """Every packet in one conversation, and the readable part of it."""
         from . import packets as packets_module
 
-        log = self.packet_log
+        log, problem = self.packet_log_for(session_id)
         if log is None:
-            return {"error": "No capture is loaded for browsing."}
+            return {"error": problem}
         record = log.get(number)
         if record is None:
             return {"error": "There is no packet number %d in this capture." % number}
@@ -214,12 +375,12 @@ class State(object):
             "total": len(members),
         }
 
-    def packet_streams(self, limit=200):
+    def packet_streams(self, limit=200, session_id=None):
         from . import packets as packets_module
 
-        log = self.packet_log
+        log, problem = self.packet_log_for(session_id)
         if log is None:
-            return {"error": "No capture is loaded for browsing."}
+            return {"error": problem}
         rows = []
         for entry in log.streams_summary(limit):
             row = dict(entry)
@@ -337,13 +498,22 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if path in ("/", "/index.html", "/ui"):
                 return self.serve_ui()
+            if path == "/favicon.ico":
+                # Browsers ask for this on their own. Answering 404 put a red
+                # error in the console of every page the tool served.
+                self.send_response(204)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
             if path == "/api/health":
                 return self.json({"ok": True, "database": self.state.db_path,
                                   "ui": bool(self.state.ui_path),
                                   "interfaces": capture.list_interfaces()})
             if path == "/api/sessions":
-                return self.json({"sessions": self.state.store.sessions(
-                    limit=int(first(query, "limit", 100)))})
+                sessions = self.state.store.sessions(limit=int(first(query, "limit", 100)))
+                siem = [x["id"] for x in sessions if x.get("kind") == "siem"]
+                return self.json({"sessions": sessions,
+                                  "siem_session": siem[0] if siem else None})
             if path == "/api/live":
                 monitor = self.state.monitor
                 if monitor is None:
@@ -358,6 +528,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.serve_packet_ui()
             if path == "/api/packets":
                 return self.json(self.state.packet_page(
+                    session_id=first(query, "session", None),
                     filter_text=first(query, "filter", ""),
                     offset=int(first(query, "offset", 0) or 0),
                     limit=min(int(first(query, "limit", 200) or 200), 1000)))
@@ -368,7 +539,8 @@ class Handler(BaseHTTPRequestHandler):
                     for name, note in filters_module.help_text()]})
             if path == "/api/packets/streams":
                 return self.json(self.state.packet_streams(
-                    limit=int(first(query, "limit", 200) or 200)))
+                    limit=int(first(query, "limit", 200) or 200),
+                    session_id=first(query, "session", None)))
             if path.startswith("/api/packet/"):
                 rest = path[len("/api/packet/"):].strip("/").split("/")
                 try:
@@ -376,8 +548,10 @@ class Handler(BaseHTTPRequestHandler):
                 except (ValueError, IndexError):
                     return self.error_json(400, "Packet numbers are numbers.")
                 if len(rest) > 1 and rest[1] == "stream":
-                    return self.json(self.state.packet_stream(number))
-                return self.json(self.state.packet_detail(number))
+                    return self.json(self.state.packet_stream(
+                        number, session_id=first(query, "session", None)))
+                return self.json(self.state.packet_detail(
+                    number, session_id=first(query, "session", None)))
 
             if path.startswith("/api/session/"):
                 return self.session_route(path, query)
@@ -415,6 +589,8 @@ class Handler(BaseHTTPRequestHandler):
                 limit=min(int(first(query, "limit", 100)), 1000),
                 order=first(query, "order", "score"),
                 level=first(query, "level", None),
+                zone=first(query, "zone", None),
+                rule=first(query, "rule", None),
                 query=first(query, "q", None),
                 network=first(query, "network", None),
                 fingerprint=first(query, "fingerprint", None)))
@@ -425,7 +601,13 @@ class Handler(BaseHTTPRequestHandler):
             if detail is None:
                 return self.error_json(404, "%s is not in that session." % ip)
             related = db.related(session_id, ip) or {}
-            return self.json({"detail": detail, "related": related})
+            # The drill down lists only the busiest 12 ports, so take the real
+            # port count from the source row for the scan rule's sentence.
+            row = db.db.execute("SELECT ports_touched FROM source WHERE session_id=? AND ip=?",
+                                (session_id, ip)).fetchone()
+            ports_touched = row["ports_touched"] if row is not None else None
+            return self.json({"detail": detail, "related": related,
+                              "rule": self.state.rule_from_detail(detail, ports_touched)})
 
         if rest[0] == "buckets":
             return self.json({"buckets": db.buckets(
@@ -449,12 +631,19 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         parsed = urlparse(self.path)
         path = posixpath.normpath(unquote(parsed.path))
-        length = int(self.headers.get("Content-Length") or 0)
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            return self.error_json(400, "Content-Length must be a number.")
+        if length < 0 or length > 1024 * 1024:
+            return self.error_json(413, "Request body is too large.")
         raw = self.rfile.read(length) if length else b"{}"
         try:
             body = json.loads(raw.decode("utf-8") or "{}")
-        except ValueError:
+        except (ValueError, UnicodeDecodeError):
             return self.error_json(400, "That was not valid JSON.")
+        if not isinstance(body, dict):
+            return self.error_json(400, "Request body must be a JSON object.")
 
         try:
             if path == "/api/live/start":

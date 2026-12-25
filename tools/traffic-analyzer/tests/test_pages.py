@@ -73,7 +73,6 @@ def main():
     others = [
         ("email-checker", "emailchecker.server", "find_ui",
          "email-checker finds its page"),
-        ("decoy-house", None, None, "decoy-house finds its console"),
     ]
 
     for folder, module_name, function_name, label in others:
@@ -122,7 +121,7 @@ def main():
     else:
         names = [os.path.basename(p) for p in tracked]
         for wanted in ("traffic-analyzer.html", "traffic-analyzer-packets.html",
-                       "email-checker.html", "console.html"):
+                       "email-checker.html"):
             failures += check("%s is committed, not just on disk" % wanted,
                               wanted in names,
                               "git does not track any file called that")

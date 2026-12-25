@@ -115,8 +115,9 @@ class ReadStats(object):
 
 
 def _link_supported(link_type):
-    return link_type in (LINK_NULL, LINK_ETHERNET, LINK_PPP, LINK_RAW_12, LINK_RAW_14,
-                         LINK_RAW_101, LINK_LOOP, LINK_SLL, LINK_SLL2, LINK_IPV4, LINK_IPV6)
+    return link_type in (LINK_NULL, LINK_ETHERNET, LINK_PPP, LINK_PPP_ETHER,
+                         LINK_RAW_12, LINK_RAW_14, LINK_RAW_101, LINK_LOOP,
+                         LINK_SLL, LINK_SLL2, LINK_IPV4, LINK_IPV6)
 
 
 # ---------------------------------------------------------------------------
@@ -436,8 +437,11 @@ def parse_frame(data, start, length, link_type, stats):
     `data` is the whole buffer, `start` and `length` say where this frame sits
     inside it, so no slicing and no copying happens on the hot path.
     """
+    if start < 0 or length <= 0 or start >= len(data):
+        return None
     offset = start
-    end = start + length
+    end = min(start + length, len(data))
+    length = end - offset
 
     if link_type == LINK_ETHERNET:
         if length < 14:
@@ -460,7 +464,14 @@ def parse_frame(data, start, length, link_type, stats):
                     break
             if offset >= end:
                 return None
-            ethertype = ETHERTYPE_IPV4 if (data[offset] >> 4) == 4 else ETHERTYPE_IPV6
+            version = data[offset] >> 4
+            if version == 4:
+                ethertype = ETHERTYPE_IPV4
+            elif version == 6:
+                ethertype = ETHERTYPE_IPV6
+            else:
+                stats.skip("MPLS frames that are neither IPv4 nor IPv6")
+                return None
         if ethertype == ETHERTYPE_IPV4:
             return _parse_ipv4(data, offset, end, stats)
         if ethertype == ETHERTYPE_IPV6:
@@ -514,6 +525,11 @@ def parse_frame(data, start, length, link_type, stats):
             return None
         protocol = (data[offset + 14] << 8) | data[offset + 15]
         offset += 16
+        hops = 0
+        while protocol in (ETHERTYPE_VLAN, ETHERTYPE_QINQ) and offset + 4 <= end and hops < 4:
+            protocol = (data[offset + 2] << 8) | data[offset + 3]
+            offset += 4
+            hops += 1
         if protocol == ETHERTYPE_IPV4:
             return _parse_ipv4(data, offset, end, stats)
         if protocol == ETHERTYPE_IPV6:
@@ -526,6 +542,11 @@ def parse_frame(data, start, length, link_type, stats):
             return None
         protocol = (data[offset] << 8) | data[offset + 1]
         offset += 20
+        hops = 0
+        while protocol in (ETHERTYPE_VLAN, ETHERTYPE_QINQ) and offset + 4 <= end and hops < 4:
+            protocol = (data[offset + 2] << 8) | data[offset + 3]
+            offset += 4
+            hops += 1
         if protocol == ETHERTYPE_IPV4:
             return _parse_ipv4(data, offset, end, stats)
         if protocol == ETHERTYPE_IPV6:
@@ -545,6 +566,20 @@ def parse_frame(data, start, length, link_type, stats):
         stats.skip("PPP frames that are not carrying IP")
         return None
 
+    if link_type == LINK_PPP_ETHER:
+        # PPPoE session header (6 bytes) + PPP protocol (2 bytes)
+        if length < 8:
+            stats.skip("PPPoE frames shorter than a PPPoE header")
+            return None
+        protocol = (data[offset + 6] << 8) | data[offset + 7]
+        offset += 8
+        if protocol == 0x0021:
+            return _parse_ipv4(data, offset, end, stats)
+        if protocol == 0x0057:
+            return _parse_ipv6(data, offset, end, stats)
+        stats.skip("PPPoE frames that are not carrying IP")
+        return None
+
     stats.skip("frames from a link type this tool does not decode")
     return None
 
@@ -556,6 +591,18 @@ def _ports(data, payload, end, proto, packet):
         packet["dport"] = (data[payload + 2] << 8) | data[payload + 3]
         packet["flags"] = data[payload + 13]
         packet["window"] = (data[payload + 14] << 8) | data[payload + 15]
+        # The request line of a plain HTTP request, so repeated probes for
+        # files like /.env can be told apart from ordinary page views.
+        if packet["dport"] is not None and payload + 20 <= end:
+            start = payload + (data[payload + 12] >> 4) * 4
+            if start < end:
+                head = bytes(data[start:min(start + 8, end)])
+                if head[:4] in (b"GET ", b"POST", b"HEAD", b"PUT "):
+                    line = bytes(data[start:min(start + 300, end)]).split(b"\r\n", 1)[0]
+                    parts = line.split(b" ")
+                    if len(parts) >= 2:
+                        target = parts[1].decode("latin-1", "replace")
+                        packet["http_path"] = target.split("?", 1)[0][:200]
     elif proto == 17 and payload + 8 <= end:
         packet["sport"] = (data[payload] << 8) | data[payload + 1]
         packet["dport"] = (data[payload + 2] << 8) | data[payload + 3]
@@ -675,9 +722,22 @@ def open_live(interface="any"):
         try:
             sock.bind((interface, 0))
         except OSError as exc:
+            sock.close()
             raise CaptureError("Could not listen on %s: %s" % (interface, exc))
     sock.settimeout(1.0)
     return sock
+
+
+# Linux ARP hardware types that deliver raw IP frames with no Ethernet header
+# (e.g. TUN/WireGuard interfaces).
+ARPHRD_RAW_IP = (519, 65534)  # ARPHRD_RAWIP, ARPHRD_NONE
+
+
+def link_type_for_hatype(hatype):
+    """Map a Linux AF_PACKET hatype from recvfrom_into() to a capture link type."""
+    if hatype in ARPHRD_RAW_IP:
+        return LINK_RAW_101
+    return LINK_ETHERNET
 
 
 def list_interfaces():
@@ -759,14 +819,20 @@ def public_address(timeout=2.5):
     query += struct.pack("!HH", 1, 1)          # A record, IN class
 
     for resolver in ("208.67.222.222", "208.67.220.220"):
+        sock = None
         try:
             sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
             sock.settimeout(timeout)
             sock.sendto(bytes(query), (resolver, 53))
             data, _ = sock.recvfrom(512)
-            sock.close()
         except OSError:
             continue
+        finally:
+            if sock is not None:
+                try:
+                    sock.close()
+                except OSError:
+                    pass
 
         # Walk to the end of the question, then read the first answer.
         offset = 12

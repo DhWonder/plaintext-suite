@@ -27,6 +27,35 @@ const PORT_NAMES = Object.assign({}, SENSITIVE_PORTS, {53:"DNS",123:"NTP",143:"I
   9200:"Elasticsearch",5900:"VNC"});
 // Doors that should never face the open internet.
 const ADMIN_PORTS = new Set([22, 3389, 445, 3306, 5432, 1433, 5900, 23]);
+// Login doors on non standard ports used by honeypots, as in the Python engine.
+const HONEYPOT_LOGIN_PORTS = {2323:"Telnet (alternate)", 2222:"SSH (alternate)", 2121:"FTP (alternate)"};
+const LOGIN_PORTS = new Set([...ADMIN_PORTS, 2323, 2222, 2121]);
+const HONEYPOT_WEB_PORTS = new Set([8080, 8443, 2525]);
+const BEACON_IGNORED_PORTS = new Set([53, 67, 68, 123, 137, 138, 1900, 5353, 5355, 546, 547]);
+const EPHEMERAL_PORT_MIN = 32768;
+const PROBE_MIN_CONNECTIONS = 10;
+const AMPLIFICATION_MIN_BYTES = 468;
+const SENSITIVE_PATH_MARKERS = ["/.env", "/.git", "/staff/loot/", "/.aws", "/wp-config",
+  "/config.php", "/backup", "/.ssh", "/id_rsa", "/actuator/env", "/phpmyadmin",
+  "/server-status", "/etc/passwd", "/vendor/phpunit", "/.svn", "/.ds_store", "/dump.sql"];
+function isSensitivePath(path){
+  const low = (path || "").toLowerCase();
+  return SENSITIVE_PATH_MARKERS.some(m => low.indexOf(m) >= 0);
+}
+function inDocker(ip){
+  if(ip.indexOf(":") >= 0) return false;
+  const p = ip.split(".").map(Number);
+  return p[0] === 172 && p[1] >= 16 && p[1] <= 31;
+}
+function zoneOf(ip, localIps){
+  if((localIps && localIps.has(ip)) || isLoopback(ip)) return "local";
+  if(inDocker(ip)) return "docker";
+  if(isPrivate(ip)) return "lan";
+  return "external";
+}
+function portLabel(port){
+  return SENSITIVE_PORTS[port] || HONEYPOT_LOGIN_PORTS[port] || PORT_NAMES[port] || "a remote access port";
+}
 
 const PROTO_NAMES = {1:"ICMP",6:"TCP",17:"UDP",47:"GRE",50:"ESP",58:"ICMPv6",132:"SCTP"};
 
@@ -57,10 +86,12 @@ for(const [name, blocks] of REGION_BLOCKS){ for(const b of blocks) REGION_LOOKUP
 
 function regionOf(ip){
   if(ip.indexOf(":") >= 0) return regionOfV6(ip);
-  const first = parseInt(ip, 10);
-  if(first === 10 || first === 127 || first === 172 || first === 192 || first === 169)
-    return "private or local";
-  return REGION_LOOKUP[first] || "ARIN (North America)";
+  // Same rules as the Python side: private ranges match isPrivate(), and an
+  // octet that is not in the registry table is unknown, not a guess at ARIN.
+  if(isPrivate(ip)) return "private or local";
+  const first = parseInt(ip.split(".")[0], 10);
+  if(isNaN(first)) return "unknown";
+  return REGION_LOOKUP[first] || "unknown";
 }
 function regionOfV6(ip){
   const low = ip.toLowerCase();
@@ -76,8 +107,56 @@ function regionOfV6(ip){
   if(head >= 0x2c00 && head < 0x2d00) return "AFRINIC (Africa)";
   return "unknown";
 }
+function expandV6(ip){
+  // Expand a compressed IPv6 address to its eight groups, or null if invalid.
+  let text = ip.toLowerCase();
+  const zone = text.indexOf("%");
+  if(zone >= 0) text = text.slice(0, zone);
+  // An embedded IPv4 tail, e.g. ::ffff:192.0.2.1
+  const v4 = text.match(/(\d+)\.(\d+)\.(\d+)\.(\d+)$/);
+  if(v4){
+    const a = v4.slice(1).map(Number);
+    if(a.some(x => x > 255)) return null;
+    text = text.slice(0, v4.index) + ((a[0] << 8) | a[1]).toString(16) + ":" + ((a[2] << 8) | a[3]).toString(16);
+  }
+  const halves = text.split("::");
+  if(halves.length > 2) return null;
+  const left = halves[0] ? halves[0].split(":") : [];
+  const right = halves.length === 2 && halves[1] ? halves[1].split(":") : [];
+  let groups;
+  if(halves.length === 2){
+    const fill = 8 - left.length - right.length;
+    if(fill < 0) return null;
+    groups = left.concat(Array(fill).fill("0"), right);
+  } else {
+    groups = left;
+  }
+  if(groups.length !== 8 || groups.some(g => !/^[0-9a-f]{1,4}$/.test(g))) return null;
+  return groups.map(g => parseInt(g, 16));
+}
+function compressV6(groups){
+  // RFC 5952 style: lowercase hex, longest run of zero groups (2+) becomes "::".
+  let bestStart = -1, bestLen = 0, runStart = -1;
+  for(let i = 0; i <= 8; i++){
+    if(i < 8 && groups[i] === 0){ if(runStart < 0) runStart = i; }
+    else if(runStart >= 0){
+      const len = i - runStart;
+      if(len > bestLen){ bestStart = runStart; bestLen = len; }
+      runStart = -1;
+    }
+  }
+  const hex = groups.map(g => g.toString(16));
+  if(bestLen < 2) return hex.join(":");
+  return hex.slice(0, bestStart).join(":") + "::" + hex.slice(bestStart + bestLen).join(":");
+}
 function networkOf(ip){
-  if(ip.indexOf(":") >= 0) return ip.split(":").slice(0,3).join(":") + "::/48";
+  if(ip.indexOf(":") >= 0){
+    // Expand first. Slicing the compressed text turns 2001:db8::1 into
+    // 2001:db8:::/48, which is not that address's /48.
+    const groups = expandV6(ip);
+    if(!groups) return ip;
+    return compressV6([groups[0], groups[1], groups[2], 0, 0, 0, 0, 0]) + "/48";
+  }
   const parts = ip.split(".");
   if(parts.length !== 4) return ip;
   return parts.slice(0,3).join(".") + ".0/24";
@@ -93,7 +172,7 @@ function isPrivate(ip){
   }
   const p = ip.split(".").map(Number);
   return p[0]===10 || p[0]===127 || (p[0]===172 && p[1]>=16 && p[1]<=31)
-      || (p[0]===192 && p[1]===168) || p[0]===169;
+      || (p[0]===192 && p[1]===168) || (p[0]===169 && p[1]===254);
 }
 function guessInitialTtl(ttl){
   if(ttl <= 64)  return [64,  "Linux, Unix or a phone", 64 - ttl];
@@ -181,6 +260,21 @@ function readPorts(b, pay, end, proto, pkt){
     pkt.sport = (b[pay]<<8)|b[pay+1];
     pkt.dport = (b[pay+2]<<8)|b[pay+3];
     pkt.flags = b[pay+13];
+    if(pay + 20 <= end){
+      const start = pay + (b[pay+12] >> 4) * 4;
+      if(start + 4 <= end){
+        const m = String.fromCharCode(b[start], b[start+1], b[start+2], b[start+3]);
+        if(m === "GET " || m === "POST" || m === "HEAD" || m === "PUT "){
+          let line = "";
+          for(let i = start; i < Math.min(start + 300, end); i++){
+            if(b[i] === 13 || b[i] === 10) break;
+            line += String.fromCharCode(b[i]);
+          }
+          const parts = line.split(" ");
+          if(parts.length >= 2) pkt.http_path = parts[1].split("?")[0].slice(0, 200);
+        }
+      }
+    }
   } else if(proto === 17 && pay + 8 <= end){
     pkt.sport = (b[pay]<<8)|b[pay+1];
     pkt.dport = (b[pay+2]<<8)|b[pay+3];
@@ -316,6 +410,70 @@ function parseFrame(b, start, length, linkType, stats){
    -------------------------------------------------------------------- */
 function bump(map, key){ map.set(key, (map.get(key) || 0) + 1); }
 
+// Periodic beaconing (C2.BEACON.PERIODIC). Same constants and math as
+// trafficanalyzer/analyse.py, so both engines agree.
+const BEACON_GAP_SECONDS = 1.0;
+const BEACON_MAX_FLOWS = 32;
+const BEACON_KEEP_TIMES = 64;
+const BEACON_MIN_CHECKINS = 6;
+const BEACON_MIN_SPAN = 30.0;
+const BEACON_MIN_MEDIAN = 3.0;
+const BEACON_MAX_JITTER = 0.18;
+
+function trackCheckin(s, ts, p){
+  const key = p.dst + "|" + (p.dport === null || p.dport === undefined ? "none" : p.dport);
+  const flow = s.checkins.get(key);
+  if(!flow){
+    if(s.checkins.size >= BEACON_MAX_FLOWS) return;
+    s.checkins.set(key, { last: ts, times: [ts], dst: p.dst, dport: p.dport });
+    return;
+  }
+  if(ts - flow.last >= BEACON_GAP_SECONDS){
+    flow.times.push(ts);
+    if(flow.times.length > BEACON_KEEP_TIMES) flow.times.splice(0, flow.times.length - BEACON_KEEP_TIMES);
+  }
+  if(ts > flow.last) flow.last = ts;
+}
+
+function medianOf(values){
+  const ordered = values.slice().sort((a,b) => a - b);
+  const n = ordered.length;
+  if(!n) return 0;
+  const mid = Math.floor(n / 2);
+  return n % 2 ? ordered[mid] : (ordered[mid - 1] + ordered[mid]) / 2;
+}
+
+function beaconSentence(beacon){
+  const where = (beacon.dport !== null && beacon.dport !== undefined) ? " to port " + beacon.dport : "";
+  return "checked in" + where + " every ~" + beacon.interval.toFixed(1) + "s with low jitter ("
+    + beacon.checkins + " times), consistent with automated beaconing";
+}
+
+function beaconStats(input){
+  const times = input.slice().sort((a,b) => a - b);
+  if(times.length < BEACON_MIN_CHECKINS) return null;
+  const span = times[times.length - 1] - times[0];
+  if(span < BEACON_MIN_SPAN) return null;
+  const gaps = [];
+  for(let i = 1; i < times.length; i++) gaps.push(times[i] - times[i - 1]);
+  const median = medianOf(gaps);
+  if(median < BEACON_MIN_MEDIAN) return null;
+  const mad = medianOf(gaps.map(g => Math.abs(g - median)));
+  const jitter = 1.4826 * mad / median;
+  if(jitter > BEACON_MAX_JITTER) return null;
+  return { checkins: times.length, interval: median, jitter, span };
+}
+
+function findBeacon(s){
+  let best = null;
+  for(const flow of s.checkins.values()){
+    const stats = beaconStats(flow.times);
+    if(!stats) continue;
+    if(!best || stats.checkins > best.checkins) best = Object.assign({}, stats, { dst: flow.dst, dport: flow.dport });
+  }
+  return best;
+}
+
 function topOf(map){
   let bestKey = null, bestValue = -1;
   for(const [k, v] of map){ if(v > bestValue){ bestValue = v; bestKey = k; } }
@@ -378,7 +536,8 @@ class Analyzer {
             sizes:new Map(), ttls:new Map(), targets:new Map(),
             syn:0, ack:0, rst:0, fin:0, otherFlags:0,
             buckets:new Map(), recent:[], pruned:false,
-            family:p.family, fragments:0 };
+            family:p.family, fragments:0,
+            checkins:new Map(), synack:0, probes:0, probePaths:new Map() };
       this.sources.set(p.src, s);
     }
 
@@ -397,12 +556,18 @@ class Analyzer {
     const f = p.flags;
     if(f){
       if((f & SYN) && !(f & ACK)) s.syn++;
+      else if((f & SYN) && (f & ACK)) s.synack++;
       else if(f & ACK) s.ack++;
       else if(f & RST) s.rst++;
       else s.otherFlags++;
       if(f & FIN) s.fin++;
     }
+    if(p.http_path && isSensitivePath(p.http_path)){
+      s.probes++;
+      if(s.probePaths.size < 50 || s.probePaths.has(p.http_path.slice(0,120))) bump(s.probePaths, p.http_path.slice(0,120));
+    }
     bump(s.buckets, Math.floor(ts));
+    trackCheckin(s, ts, p);
 
     if(s.recent.length < RECENT_PACKETS){
       s.recent.push({ ts: Math.round(ts*10000)/10000, dst:p.dst, proto:p.proto,
@@ -431,22 +596,46 @@ class Analyzer {
     if(this.lastSeen === null || ts > this.lastSeen) this.lastSeen = ts;
   }
 
+  outboundBeacon(ip, s){
+    const zone = zoneOf(ip, this.localIps);
+    if(zone === "external") return null;
+    let best = null;
+    for(const flow of s.checkins.values()){
+      const dport = flow.dport;
+      if(dport === null || dport === undefined || dport >= EPHEMERAL_PORT_MIN || BEACON_IGNORED_PORTS.has(dport)) continue;
+      if(zoneOf(flow.dst, this.localIps) !== "external") continue;
+      const found = beaconStats(flow.times);
+      if(!found) continue;
+      if(best === null || found.checkins > best.checkins) best = Object.assign({}, found, {dst: flow.dst, dport: dport});
+    }
+    return best;
+  }
+
   isConversation(ip, s){
     const outbound = this.sentTo.get(ip) || 0;
     if(outbound < 3) return false;
     // A flood gets answers too. Answers are not agreement.
-    if(s.syn >= 15 && s.ack === 0) return false;
+    if(s.syn >= 15 && s.ack < s.syn / 5) return false;
     const [topDport] = s.dports.size ? topOf(s.dports) : [null];
-    if(topDport !== null && ADMIN_PORTS.has(topDport) && s.syn >= 15) return false;
+    if(topDport !== null && LOGIN_PORTS.has(topDport) && s.syn >= 15) return false;
+    if(s.probes >= 3) return false;
+    if(topDport !== null && HONEYPOT_WEB_PORTS.has(topDport) && s.syn >= PROBE_MIN_CONNECTIONS
+       && ip !== undefined && !isPrivate(ip)) return false;
     if(topDport === 53 && s.packets >= 80 && (s.bytes / s.packets) > 110) return false;
     const [topSport] = s.sports.size ? topOf(s.sports) : [null];
-    if(topSport !== null && AMPLIFIER_PORTS[topSport] && outbound < s.packets * 0.02) return false;
+    if(topSport !== null && AMPLIFIER_PORTS[topSport] && outbound < s.packets * 0.02
+       && (s.bytes / s.packets) >= AMPLIFICATION_MIN_BYTES) return false;
     return true;
   }
 
   score(s, ip){
     // Our own address is not a visitor.
     if(ip !== undefined && this.localIps.has(ip)){
+      const own = this.outboundBeacon(ip, s);
+      if(own){
+        return { level:"high", score:45, reasons:[beaconSentence(own)],
+                 rate: s.packets / Math.max((s.last||0) - (s.first||0), 1.0), isScan:false };
+      }
       return { level:"normal", score:0,
                reasons:["this is this machine's own traffic going out, not somebody sending to you"],
                rate: s.packets / Math.max((s.last||0) - (s.first||0), 1.0), isScan:false };
@@ -470,10 +659,14 @@ class Analyzer {
     else if(rate >= 12){ score += 12; reasons.push("sending about "+Math.floor(rate)+" packets a second, busier than a typical visitor"); }
 
     const distinctPorts = s.dports.size;
-    const isScan = s.syn >= 15 && distinctPorts >= 10;
+    const isScan = s.syn >= 15 && distinctPorts >= 10 && s.ack < s.syn / 5;
     if(isScan){
       score += 45;
-      reasons.push("knocked on "+distinctPorts+" different ports without completing a single connection, which is somebody mapping out what you have running rather than flooding you");
+      if(s.ack === 0){
+        reasons.push("knocked on "+distinctPorts+" different ports without completing a single connection, which is somebody mapping out what you have running rather than flooding you");
+      } else {
+        reasons.push("knocked on "+distinctPorts+" different ports while completing almost no connections, which is somebody mapping out what you have running rather than flooding you");
+      }
     } else if(s.syn >= 20 && s.ack === 0 && distinctPorts <= 3){
       score += 40;
       reasons.push("opened "+s.syn+" connections and never completed a single one, all against the same service, which is the signature of a SYN flood");
@@ -485,8 +678,11 @@ class Analyzer {
     const [topSport, sportCount] = topOf(s.sports);
     if(topSport !== null && AMPLIFIER_PORTS[topSport] && sportCount > 5){
       const avg = s.bytes / s.packets;
+      const outboundHere = this.sentTo.get(ip) || 0;
+      if(avg >= AMPLIFICATION_MIN_BYTES || (outboundHere < s.packets * 0.02 && avg >= 200)){
       score += 40;
       reasons.push("traffic is arriving from "+AMPLIFIER_PORTS[topSport]+" (port "+topSport+") at an average of "+Math.floor(avg)+" bytes a packet, which means this server is being used to reflect and amplify an attack");
+      }
     }
 
     if(!indoors && s.packets >= 20 && s.sizes.size){
@@ -512,10 +708,10 @@ class Analyzer {
     }
 
     // Knocking on a remote access door over and over is password guessing.
-    if(topDportAll !== null && ADMIN_PORTS.has(topDportAll) && s.syn >= 20){
-      score += 35;
+    if(topDportAll !== null && LOGIN_PORTS.has(topDportAll) && s.syn >= 20){
+      score += 40;
       reasons.push("opened " + s.syn + " separate connections to "
-        + (SENSITIVE_PORTS[topDportAll] || "a remote access port")
+        + portLabel(topDportAll)
         + ". Traffic this repetitive against a login is password guessing, not somebody using the service");
     }
 
@@ -548,6 +744,27 @@ class Analyzer {
         + "as well, so this is a two way conversation your side started rather than traffic being "
         + "aimed at you");
     }
+    if(s.probes >= 3){
+      score = Math.max(score, 45);
+      const paths = [...s.probePaths.entries()].sort((a,b) => b[1]-a[1]).slice(0,3).map(e => e[0]).join(", ");
+      reasons.push("asked " + s.probes + " times for sensitive files such as " + paths
+        + ", which is somebody looking for credentials and configuration to steal");
+    }
+    if(topDportAll !== null && HONEYPOT_WEB_PORTS.has(topDportAll) && s.syn >= PROBE_MIN_CONNECTIONS
+       && ip !== undefined && !isPrivate(ip) && !this.localIps.has(ip)){
+      score = Math.max(score, 40);
+      reasons.push("opened " + s.syn + " connections to port " + topDportAll
+        + ", far more than a visitor browsing a website");
+    }
+    const brute = topDportAll !== null && LOGIN_PORTS.has(topDportAll) && s.syn >= 20;
+    const beacon = (ip === undefined || brute) ? null : this.outboundBeacon(ip, s);
+    if(beacon){
+      score = Math.max(score, 45);
+      const where = (beacon.dport !== null && beacon.dport !== undefined) ? " to port " + beacon.dport : "";
+      reasons.push("checked in" + where + " every ~" + beacon.interval.toFixed(1)
+        + "s with low jitter (" + beacon.checkins + " times), consistent with automated beaconing");
+    }
+
     if(indoorsNote) reasons.push(indoorsNote);
 
     let level;
@@ -594,6 +811,23 @@ class Analyzer {
         syn: s.syn, ack: s.ack, rst: s.rst, family: s.family,
         hostname: this.names[ip] || ""
       };
+      const zone = zoneOf(ip, this.localIps);
+      const tzs = new Set([...s.targets.keys()].map(t => zoneOf(t, this.localIps)));
+      row.zone = zone;
+      row.direction = zone === "external" ? "inbound" : (tzs.has("external") ? "outbound" : "internal");
+      row.probes = s.probes;
+      row.probe_paths = [...s.probePaths.entries()].sort((a,b) => b[1]-a[1]).slice(0,5).map(e => e[0]);
+      {
+        const avg = s.bytes / (s.packets || 1);
+        const outHere = this.sentTo.get(ip) || 0;
+        row.amplified = topSport !== null && !!AMPLIFIER_PORTS[topSport] && (s.sports.get(topSport) || 0) > 5
+          && (avg >= AMPLIFICATION_MIN_BYTES || (outHere < s.packets * 0.02 && avg >= 200));
+      }
+      const bruteRow = topDport !== null && LOGIN_PORTS.has(topDport) && s.syn >= 20;
+      const beacon = bruteRow ? null : this.outboundBeacon(ip, s);
+      row.beacon = !!beacon;
+      row.beacon_interval = beacon ? Math.round(beacon.interval * 1000) / 1000 : null;
+      row.beacon_checkins = beacon ? beacon.checkins : 0;
       row.fingerprint = this.fingerprint(row, s);
       out.push(row);
     }
@@ -783,22 +1017,41 @@ function describeFingerprint(signature){
 }
 
 function ruleFor(row){
+  if(row.level !== "critical" && row.level !== "high"){
+    if(row.level === "watch") return ["TRAFFIC.WATCH", "worth a look, not clearly hostile"];
+    return ["TRAFFIC.OBSERVED", "ordinary traffic"];
+  }
+  const dport = row.top_dport;
+  const syn = row.syn || 0, ack = row.ack || 0;
   if(row.scan) return ["FLOOD.SCAN.PORTSWEEP",
     "walked across " + (row.ports_touched || 0) + " ports looking for something open"];
-  if(AMPLIFIER_PORTS[row.top_sport]) return [
-    "FLOOD.AMP." + AMPLIFIER_PORTS[row.top_sport].toUpperCase().replace(/ /g, ""),
-    "reflected off a " + AMPLIFIER_PORTS[row.top_sport] + " server, arriving already multiplied"];
-  if(row.syn > 10 && !row.ack) return ["FLOOD.TCP.SYN",
-    "opened " + row.syn + " connections and finished none of them"];
+  if(LOGIN_PORTS.has(dport) && syn >= 20 && ack >= syn / 10)
+    return ["BRUTE.ADMIN.LOGIN", "opened " + syn + " connections to " + portLabel(dport)
+            + ", consistent with password guessing"];
+  if((row.probes || 0) >= 3)
+    return ["RECON.LOOT.CHAIN", "asked " + row.probes + " times for sensitive files ("
+            + ((row.probe_paths || []).join(", ") || "sensitive files") + ")"];
+  if(row.beacon) return ["C2.BEACON.PERIODIC",
+    "checked in every ~" + (row.beacon_interval || 0).toFixed(1) + "s with low jitter ("
+    + (row.beacon_checkins || 0) + " times), consistent with automated beaconing"];
+  const sport = row.top_sport;
+  if(row.amplified && AMPLIFIER_PORTS[sport]) return [
+    "FLOOD.AMP." + AMPLIFIER_PORTS[sport].toUpperCase().replace(/ /g, ""),
+    "reflected off a " + AMPLIFIER_PORTS[sport] + " server, arriving already multiplied"];
+  const packets = row.packets || 0;
+  if(dport === 53 && packets >= 80 && (row.bytes || 0) / packets > 110)
+    return ["EXFIL.DNS.TUNNEL", "sent " + packets.toLocaleString("en-US")
+            + " oversized DNS queries averaging " + Math.floor((row.bytes || 0) / packets) + " bytes each"];
+  if(syn > 10 && ack < syn / 10) return ["FLOOD.TCP.SYN",
+    "opened " + syn + " connections and finished " + (ack ? "almost none" : "none") + " of them"];
   if(row.protocol === "ICMP" || row.protocol === "ICMPv6")
     return ["FLOOD.ICMP.ECHO", "ping traffic sent only to use up bandwidth"];
-  if(row.top_dport === 22 || row.top_dport === 3389 || row.top_dport === 445)
-    return ["PROBE.ADMIN.PORT", "probing " + (SENSITIVE_PORTS[row.top_dport] || "a remote access port")
-            + ", which should not face the internet"];
+  if(dport === 22 || dport === 3389 || dport === 445 || HONEYPOT_LOGIN_PORTS[dport])
+    return ["PROBE.ADMIN.PORT", "probing " + portLabel(dport) + ", which should not face the internet"];
+  if(HONEYPOT_WEB_PORTS.has(dport) && syn >= PROBE_MIN_CONNECTIONS)
+    return ["PROBE.WEB.REPEATED", "opened " + syn + " connections to web port " + dport];
   if(row.protocol === "UDP") return ["FLOOD.UDP.GENERIC", "one way UDP aimed at filling the line"];
-  if(row.level === "critical" || row.level === "high")
-    return ["TRAFFIC.HOSTILE", "behaving unlike a normal visitor"];
-  return ["TRAFFIC.OBSERVED", "ordinary traffic"];
+  return ["TRAFFIC.HOSTILE", "behaving unlike a normal visitor"];
 }
 
 function verdictFor(vectors, hostileCount, hostilePackets, total, hostile, localIps){

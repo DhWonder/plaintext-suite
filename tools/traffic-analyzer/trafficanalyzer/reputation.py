@@ -179,6 +179,32 @@ def greynoise(ip, key="", timeout=TIMEOUT):
     return result
 
 
+
+class _LookupFailed(object):
+    """A timeout or a temporary resolver error. Not 'this name is not listed'."""
+
+    def __repr__(self):
+        return "LOOKUP_FAILED"
+
+
+LOOKUP_FAILED = _LookupFailed()
+
+
+def _name_is_missing(exc):
+    """True only for a confirmed missing name.
+
+    socket.gaierror is a subclass of OSError. A bare OSError handler would
+    treat EAI_AGAIN and a timeout as 'not listed', which they are not.
+    """
+    code = getattr(exc, "errno", None)
+    missing = []
+    for name in ("EAI_NONAME", "EAI_NODATA"):
+        value = getattr(socket, name, None)
+        if value is not None:
+            missing.append(value)
+    return code in missing
+
+
 def _resolve(name, timeout=TIMEOUT):
     """Ask this machine's own resolver, not a public one.
 
@@ -192,10 +218,12 @@ def _resolve(name, timeout=TIMEOUT):
     try:
         socket.setdefaulttimeout(timeout)
         return socket.gethostbyname_ex(name)[2]
-    except socket.gaierror:
-        return None                      # no such name: not listed
+    except socket.gaierror as exc:
+        if _name_is_missing(exc):
+            return None                  # confirmed missing name: not listed
+        return LOOKUP_FAILED             # EAI_AGAIN and the like are not "not listed"
     except OSError:
-        return None
+        return LOOKUP_FAILED             # timeout. gaierror is an OSError, so this is the rest
     finally:
         socket.setdefaulttimeout(previous)
 
@@ -209,7 +237,11 @@ def _list_usable(zone, test_point, refusals, timeout=TIMEOUT, resolver=None):
     resolver = resolver or _resolve
     if zone in _usable_cache:
         return _usable_cache[zone]
-    answers = resolver("%s.%s" % (test_point, zone), timeout) or []
+    answers = resolver("%s.%s" % (test_point, zone), timeout)
+    if answers is LOOKUP_FAILED:
+        _usable_cache[zone] = LOOKUP_FAILED
+        return LOOKUP_FAILED
+    answers = answers or []
     good = [a for a in answers if a.startswith("127.") and a not in refusals]
     _usable_cache[zone] = bool(good)
     return _usable_cache[zone]
@@ -228,7 +260,14 @@ def blocklist(ip, name, zone, test_point, refusals, meaning, timeout=TIMEOUT,
         return {"source": name, "ok": False, "known": False, "benign": False,
                 "why": "That is not an address %s can be asked about." % name}
 
-    if not _list_usable(zone, test_point, refusals, timeout, resolver):
+    usable = _list_usable(zone, test_point, refusals, timeout, resolver)
+    if usable is LOOKUP_FAILED:
+        return {"source": name, "ok": False, "known": False, "benign": False,
+                "lookup_failed": True,
+                "why": ("Could not check %s: the lookup failed (a timeout or a "
+                        "temporary resolver error). That is not the same as the "
+                        "address being clean." % name)}
+    if not usable:
         return {"source": name, "ok": False, "known": False, "benign": False,
                 "unusable": True,
                 "why": ("%s would not answer its own test lookup from this machine. "
@@ -236,6 +275,12 @@ def blocklist(ip, name, zone, test_point, refusals, meaning, timeout=TIMEOUT,
                         "resolver, so this says nothing about the address." % name)}
 
     answers = resolver(".".join(reversed(parts)) + "." + zone, timeout)
+    if answers is LOOKUP_FAILED:
+        return {"source": name, "ok": False, "known": False, "benign": False,
+                "lookup_failed": True,
+                "why": ("Could not check %s: the lookup failed (a timeout or a "
+                        "temporary resolver error). That is not the same as the "
+                        "address being clean." % name)}
     if answers is None:
         return {"source": name, "ok": True, "known": False, "benign": False,
                 "why": "%s does not list it." % name}

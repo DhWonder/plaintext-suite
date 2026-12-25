@@ -220,7 +220,7 @@
  .pill.critical{background:rgba(251,113,133,.17);color:var(--red)}
  .pill.high{background:rgba(251,191,36,.17);color:var(--amber)}
  .pill.watch{background:rgba(34,211,238,.15);color:var(--cyan)}
- .pill.normal{background:rgba(52,211,153,.15);color:var(--mint)}
+ .rulebadge{display:inline-block;font:600 .68rem/1.5 var(--mono, monospace);padding:0 6px;border-radius:6px;border:1px solid var(--line);color:var(--cyan, #22D3EE);white-space:nowrap}.pill.normal{background:rgba(52,211,153,.15);color:var(--mint)}
 
  /* source browser */
  .filters{display:flex;gap:9px;align-items:center;flex-wrap:wrap;margin-bottom:12px}
@@ -390,6 +390,22 @@
  .foot{color:var(--muted);font-size:.8rem;border-top:1px solid var(--line);padding:16px 0 40px;
    margin-top:8px}
  .foot b{color:var(--text)}
+ .exportbar{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin:-4px 0 12px}
+ .exportlbl{font-family:'JetBrains Mono',monospace;font-size:.7rem;letter-spacing:.12em;
+   text-transform:uppercase;color:var(--muted);margin-right:2px}
+ .xbtn{background:rgba(255,255,255,.04);color:var(--text);border:1px solid var(--line2);
+   border-radius:8px;padding:5px 12px;font:600 .78rem 'JetBrains Mono',monospace;cursor:pointer;
+   transition:border-color .18s,color .18s}
+ .xbtn:hover{border-color:var(--cyan);color:var(--cyan)}
+ .exportnote{color:var(--muted);font-size:.78rem}
+ .blockpanel{border:1px solid var(--line2);border-radius:12px;padding:12px 14px;margin:0 0 14px;
+   background:rgba(255,255,255,.02)}
+ .blockhead{display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap}
+ .blocktabs,.blockactions{display:flex;gap:8px;align-items:center}
+ .blockpanel .sub{margin:8px 0}
+ .blocktext{width:100%;box-sizing:border-box;resize:vertical;background:rgba(0,0,0,.35);
+   color:var(--text);border:1px solid var(--line2);border-radius:8px;padding:10px 12px;
+   font:12.5px/1.55 'JetBrains Mono',monospace}
 </style>
 </head>
 <body>
@@ -413,7 +429,7 @@
   <div class="bar">
     <label class="drop" id="drop">Drop a capture here, or click to choose
       <input type="file" id="file" accept=".pcap,.pcapng,.cap,.dmp,.gz" hidden></label>
-    <button class="quiet" id="examplesBtn">or see what an attack looks like</button>
+    <button class="quiet" id="examplesBtn" style="display:none">or see what an attack looks like</button>
     <select class="sel" id="sessions" style="display:none"></select>
     <button class="btn live" id="liveBtn" style="display:none">Start live capture</button>
     <button class="quiet" id="resetBtn" style="display:none">reset</button>
@@ -564,7 +580,40 @@
         <span class="chip" data-level="high">High</span>
         <span class="chip" data-level="watch">Watch</span>
         <span class="chip" data-level="normal">Normal</span>
+        <select class="sel" id="zoneFilter" title="zone">
+          <option value="">all zones</option><option value="external">external</option>
+          <option value="lan">lan</option><option value="docker">docker</option><option value="local">local</option>
+        </select>
+        <select class="sel" id="ruleFilter" title="rule">
+          <option value="">all rules</option>
+          <option>SESSION.COOKIE.REUSE</option><option>SSRF.IMDS.PROBE</option>
+          <option>SHELL.INTERACTIVE.BAIT</option><option>RECON.LOOT.CHAIN</option>
+          <option>BRUTE.CRED.SPRAY</option><option>C2.BEACON.PERIODIC</option>
+          <option>BRUTE.ADMIN.LOGIN</option><option>FLOOD.TCP.SYN</option>
+          <option>FLOOD.SCAN.PORTSWEEP</option><option>RECON.LOOT.CHAIN</option>
+        </select>
         <span class="count" id="srcCount"></span>
+      </div>
+      <div class="exportbar" id="exportBar">
+        <span class="exportlbl">Export</span>
+        <button class="xbtn" id="exportCsv" type="button" title="Download the addresses in this list as CSV">CSV</button>
+        <button class="xbtn" id="exportJson" type="button" title="Download the analysis summary and hostile addresses as JSON">JSON</button>
+        <button class="xbtn" id="exportBlock" type="button" title="Firewall commands that block the hostile outside addresses">Blocklist</button>
+        <span class="exportnote" id="exportNote" role="status"></span>
+      </div>
+      <div class="blockpanel" id="blockPanel" style="display:none">
+        <div class="blockhead">
+          <div class="blocktabs">
+            <span class="chip on" data-fw="ufw" id="fwUfw">ufw</span>
+            <span class="chip" data-fw="iptables" id="fwIptables">iptables</span>
+          </div>
+          <div class="blockactions">
+            <button class="xbtn" id="blockCopy" type="button">Copy</button>
+            <button class="xbtn" id="blockClose" type="button">Close</button>
+          </div>
+        </div>
+        <p class="sub" id="blockNote"></p>
+        <textarea class="blocktext" id="blockText" readonly spellcheck="false" rows="8"></textarea>
       </div>
       <div id="activeFilter" style="display:none;margin-bottom:10px"></div>
       <div class="scroller" id="srcScroll">
@@ -576,7 +625,7 @@
             <th data-sort="bytes" class="num">Bytes</th>
             <th data-sort="rate" class="num">Rate/s</th>
             <th data-sort="ports" class="num">Ports</th>
-            <th>Protocol</th><th>Network</th><th>Region</th>
+            <th>Protocol</th><th data-sort="rule">Rule</th><th data-sort="zone">Zone / direction</th><th>Network</th><th>Region</th>
           </tr></thead>
           <tbody id="srcBody"></tbody>
         </table>

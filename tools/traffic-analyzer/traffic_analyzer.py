@@ -18,6 +18,10 @@ USAGE
       sudo python3 traffic_analyzer.py live eth0
       sudo python3 traffic_analyzer.py live any --seconds 60 --save
 
+  Replay a capture file through the live alert log pipeline (no sudo needed)
+      python3 traffic_analyzer.py replay attack.pcap --log alerts.log
+      python3 traffic_analyzer.py replay attack.pcap --log alerts.log --jsonl alerts.jsonl
+
   Open the browser view, which shows both the past and the present
       python3 traffic_analyzer.py watch
       sudo python3 traffic_analyzer.py watch --live eth0
@@ -51,7 +55,10 @@ OPTIONS
   --save           record this run in the database so you can look at it later
   --db FILE        which database to use (default ~/.traffic-analyzer/history.db)
   --seconds N      stop a live capture after N seconds
-  --log FILE       append alerts to a plain text log while capturing live
+  --log FILE       append alerts to a plain text log (live, replay, or file)
+  --jsonl FILE     also append structured JSONL alerts (live, replay, or file)
+  --cooldown N     seconds before repeating an alert for the same IP (default 300)
+  --realtime       pace replay to match original capture timestamps
   --port N         port for the browser view (default 8724)
   --host ADDRESS   what to listen on (default 127.0.0.1, and leave it there)
   --ui FILE        path to traffic-analyzer-ui.html if it is not found automatically
@@ -95,6 +102,7 @@ raw IP, Linux cooked capture and loopback. Nothing needs installing.
 Written by DhWonder for Plaintext IT. MIT licensed.
 """
 
+import json
 import os
 import sys
 import time
@@ -111,7 +119,11 @@ def main():
         print(__doc__.strip())
         return 0
 
-    options, positional = parse_options(args)
+    try:
+        options, positional = parse_options(args)
+    except OptionError as exc:
+        print(exc)
+        return 2
 
     command = positional[0] if positional else ""
     if command == "notify":
@@ -120,6 +132,10 @@ def main():
         return notify.main(positional[1:] or ["show"])
     if command in ("live", "--live"):
         return command_live(positional[1:], options)
+    if command == "replay":
+        return command_replay(positional[1:], options)
+    if command in ("anglerfish", "siem"):
+        return command_anglerfish(positional[1:], options)
     if command in ("watch", "serve", "--serve"):
         return command_watch(options)
     if command == "packets":
@@ -136,26 +152,70 @@ def main():
 
 
 # ---------------------------------------------------------------------------
+class OptionError(ValueError):
+    """Raised when command line flags are unknown or missing a required value."""
+
+
+def parse_int_option(options, key, default, minimum=None):
+    raw = options.get(key)
+    if raw is None or raw == "":
+        return default
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        raise OptionError("--%s expects a whole number, got %r." % (key, raw))
+    if minimum is not None and value < minimum:
+        raise OptionError("--%s must be at least %d." % (key, minimum))
+    return value
+
+
 def parse_options(args):
     """Pull the --flags out, leave everything else alone."""
-    takes_value = {"--html", "--json", "--db", "--seconds", "--log", "--port",
-                   "--host", "--ui", "--top", "--note", "--live", "--history",
+    takes_value = {"--html", "--json", "--jsonl", "--db", "--seconds", "--cooldown",
+                   "--log", "--port", "--host", "--ui", "--top", "--note",
+                   "--events", "--sessions", "--days", "--since", "--interval",
+                   "--state", "--min-level", "--alert-jsonl",
                    "--notify-config", "--vt-key", "--filter", "--show", "--follow",
                    "--limit", "--keep", "--abuseipdb-key", "--greynoise-key"}
+    optional_value = {"--live", "--history"}
+    boolean_flags = {"--save", "--open", "--reputation", "--notify", "--realtime",
+                     "--include-loopback", "--no-public-ip", "--list", "--serve",
+                     "--help", "--tail", "--include-docker", "--no-save"}
     options = {}
     positional = []
     index = 0
     while index < len(args):
         item = args[index]
+        if item == "--":
+            positional.extend(args[index + 1:])
+            break
+        if item.startswith("--") and "=" in item:
+            flag, value = item.split("=", 1)
+            if flag in takes_value or flag in optional_value:
+                options[flag.lstrip("-")] = value
+                index += 1
+                continue
+            raise OptionError("Unknown option: %s" % flag)
         if item in takes_value:
-            value = args[index + 1] if index + 1 < len(args) else ""
-            options[item.lstrip("-")] = value
+            if index + 1 >= len(args) or args[index + 1].startswith("--"):
+                raise OptionError("%s needs a value." % item)
+            options[item.lstrip("-")] = args[index + 1]
             index += 2
             continue
-        if item.startswith("--"):
+        if item in optional_value:
+            if index + 1 < len(args) and not args[index + 1].startswith("-"):
+                options[item.lstrip("-")] = args[index + 1]
+                index += 2
+            else:
+                options[item.lstrip("-")] = True
+                index += 1
+            continue
+        if item in boolean_flags:
             options[item.lstrip("-")] = True
             index += 1
             continue
+        if item.startswith("--"):
+            raise OptionError("Unknown option: %s (run with --help to see valid options)" % item)
         positional.append(item)
         index += 1
     return options, positional
@@ -214,8 +274,14 @@ def command_file(positional, options):
         print()
         return 1
 
+    try:
+        top = parse_int_option(options, "top", 12, minimum=1)
+    except OptionError as exc:
+        print(exc)
+        return 2
+
     rows = analyzer.rows()
-    summary = analyzer.summarise(top_n=max(int(options.get("top", 12) or 12), 12), rows=rows)
+    summary = analyzer.summarise(top_n=max(top, 12), rows=rows)
     summary["read"] = {
         "format": stats.format, "compressed": stats.compressed,
         "frames": stats.frames, "used": stats.used, "truncated": stats.truncated,
@@ -224,9 +290,18 @@ def command_file(positional, options):
 
     enrich_reputation(summary, options)
 
-    report.print_report(summary, show=int(options.get("top", 12) or 12))
+    report.print_report(summary, show=top)
     print_read_notes(stats)
     write_outputs(summary, options)
+    if options.get("log") or options.get("jsonl"):
+        from trafficanalyzer import live as live_module
+        written = live_module.write_alert_log(
+            rows, log_path=options.get("log"), jsonl_path=options.get("jsonl"),
+            source_label=os.path.basename(path))
+        if options.get("log"):
+            print("  Alert log appended (%d alerts) to %s" % (written, options["log"]))
+        if options.get("jsonl"):
+            print("  JSONL alerts appended (%d alerts) to %s" % (written, options["jsonl"]))
 
     if options.get("save"):
         db = database(options)
@@ -619,20 +694,27 @@ def command_live(positional, options):
     from trafficanalyzer import live as live_module
 
     interface = positional[0] if positional else "any"
-    seconds = int(options.get("seconds") or 0)
-    db = database(options) if options.get("save") else None
-    log_path = options.get("log")
-
-    if os.name == "posix" and hasattr(os, "geteuid") and os.geteuid() != 0:
-        print("Live capture needs administrator rights. Try:")
-        print("  sudo python3 traffic_analyzer.py live %s" % interface)
-        print()
+    try:
+        seconds = parse_int_option(options, "seconds", 0, minimum=0)
+        cooldown = parse_int_option(options, "cooldown", live_module.ALERT_REPEAT_SECONDS, minimum=0)
+    except OptionError as exc:
+        print(exc)
+        return 2
 
     available = capture.list_interfaces()
     if available and interface != "any" and interface not in available:
         print("There is no interface called %s on this machine." % interface)
         print("Available: %s" % ", ".join(available))
         return 2
+
+    if os.name == "posix" and hasattr(os, "geteuid") and os.geteuid() != 0:
+        print("Live capture needs administrator rights. Try:")
+        print("  sudo python3 traffic_analyzer.py live %s" % interface)
+        print()
+
+    db = database(options) if options.get("save") else None
+    log_path = options.get("log")
+    jsonl_path = options.get("jsonl")
 
     # Say where the emails will go, or why they will not, before the capture
     # starts. Finding out afterwards that nothing was ever going to arrive is
@@ -643,7 +725,8 @@ def command_live(positional, options):
         print()
 
     summary = live_module.run_terminal(interface, seconds, store=db, log_path=log_path,
-                                       notifier=notifier)
+                                       notifier=notifier, jsonl_path=jsonl_path,
+                                       alert_repeat=cooldown)
     if summary is None:
         if db:
             db.close()
@@ -658,6 +741,237 @@ def command_live(positional, options):
     return 0
 
 
+def command_replay(positional, options):
+    from trafficanalyzer import live as live_module
+
+    if not positional:
+        print("Which file? Try: python3 traffic_analyzer.py replay attack.pcap --log alerts.log")
+        return 2
+    path = positional[0]
+    if not os.path.exists(path):
+        print("No such file: %s" % path)
+        return 2
+
+    try:
+        cooldown = parse_int_option(options, "cooldown", live_module.ALERT_REPEAT_SECONDS, minimum=0)
+        top = parse_int_option(options, "top", 12, minimum=1)
+    except OptionError as exc:
+        print(exc)
+        return 2
+
+    db = database(options) if options.get("save") else None
+    notifier, said = notify.from_options("traffic-analyzer", options)
+    if said:
+        print(said)
+        print()
+
+    monitor = live_module.LiveMonitor(
+        interface="replay",
+        store=db,
+        log_path=options.get("log"),
+        jsonl_path=options.get("jsonl"),
+        label="replay: " + os.path.basename(path),
+        note=options.get("note", ""),
+        include_loopback=bool(options.get("include-loopback")),
+        include_docker=bool(options.get("include-docker")),
+        find_public=False,
+        notifier=notifier,
+        alert_repeat=cooldown,
+    )
+    try:
+        summary, stats = monitor.replay_file(path, realtime=bool(options.get("realtime")))
+    except capture.CaptureError as exc:
+        print("Could not read that capture: %s" % exc)
+        if db:
+            db.close()
+        return 2
+
+    if not monitor.packets_seen:
+        print("\nNothing usable in that capture.")
+        for line in report.wrap(stats.explain(), 72):
+            print("  " + line)
+        if db:
+            db.close()
+        return 1
+
+    report.print_report(summary, show=top)
+    print_read_notes(stats)
+    write_outputs(summary, options)
+    if options.get("log"):
+        print("  Replayed %s packets; alert log written to %s"
+              % ("{:,}".format(monitor.packets_seen), options["log"]))
+    if options.get("jsonl"):
+        print("  JSONL alerts written to %s" % options["jsonl"])
+    if db:
+        print("  Saved to %s" % (options.get("db") or store_module.DEFAULT_PATH))
+        db.close()
+    print()
+    return 0
+
+
+
+# ---------------------------------------------------------------------------
+# Anglerfish SIEM connector
+# ---------------------------------------------------------------------------
+SIEM_LABEL = "anglerfish SIEM connector"
+DEFAULT_ANGLERFISH_DIR = os.path.expanduser("~/grafana-loki/logs")
+
+
+def _parse_since(options):
+    if options.get("since"):
+        raw = options["since"]
+        try:
+            return float(raw)
+        except ValueError:
+            pass
+        for fmt in ("%Y-%m-%d", "%Y-%m-%dT%H:%M:%S", "%Y-%m-%d %H:%M:%S"):
+            try:
+                return time.mktime(time.strptime(raw, fmt))
+            except ValueError:
+                continue
+        raise OptionError("--since expects a date like 2026-11-22 or unix seconds.")
+    if options.get("days"):
+        try:
+            days = float(options["days"])
+        except ValueError:
+            raise OptionError("--days expects a number.")
+        return time.time() - days * 86400.0
+    return None
+
+
+def save_siem_session(db, analyzer, alerts, label=SIEM_LABEL):
+    """Write the Anglerfish analysis into the history database for the UI."""
+    rows = analyzer.sources(alerts)
+    summary = analyzer.summary(alerts=alerts, rows=rows, label=label)
+    sid = db.replace_named_session(label, "siem", "Anglerfish events and sessions")
+    payload_rows = []
+    for row in rows:
+        payload_rows.append(row)
+    # details: store.detail is normally computed from the packet analyser, so
+    # write SIEM details straight into the detail column afterwards.
+    db.save_sources(sid, payload_rows, None)
+    for row in payload_rows:
+        detail = analyzer.detail(row["ip"], alerts)
+        if detail:
+            db.db.execute("UPDATE source SET detail=? WHERE session_id=? AND ip=?",
+                          (json.dumps(detail, default=str), sid, row["ip"]))
+    if alerts:
+        db.add_alerts(sid, [(a["ts"], a["level"].lower(), a["rule"], a["ip"], a["message"])
+                            for a in alerts])
+    buckets = {}
+    for a in alerts:
+        hour = int(a["ts"] // 3600) * 3600
+        b = buckets.setdefault(hour, [0, 0])
+        b[0] += 1
+        if a["level"] in ("CRITICAL", "HIGH"):
+            b[1] += 1
+    if buckets:
+        db.save_buckets(sid, [(h, v[0], 0, v[1], 0) for h, v in sorted(buckets.items())])
+    db.finish_session(sid, summary)
+    db.db.commit()
+    return sid, rows, summary
+
+
+def command_anglerfish(positional, options):
+    from trafficanalyzer import anglerfish as af
+
+    folder = positional[0] if positional else DEFAULT_ANGLERFISH_DIR
+    if os.path.isdir(folder):
+        events = options.get("events") or os.path.join(folder, "events.jsonl")
+        sessions = options.get("sessions") or os.path.join(folder, "sessions.jsonl")
+    else:
+        events = options.get("events") or (folder if "event" in os.path.basename(folder) else None)
+        sessions = options.get("sessions") or (folder if "session" in os.path.basename(folder) else None)
+    for path in (events, sessions):
+        if path and not os.path.exists(path):
+            print("No such file: %s" % path)
+            return 2
+    try:
+        since = _parse_since(options)
+        interval = parse_int_option(options, "interval", 30, minimum=1)
+    except OptionError as exc:
+        print(exc)
+        return 2
+
+    log_path = options.get("log")
+    jsonl_path = options.get("jsonl") or options.get("alert-jsonl")
+    min_level = (options.get("min-level") or "WATCH").upper()
+    state_path = options.get("state")
+    if state_path is None and (log_path or jsonl_path):
+        base = log_path or jsonl_path
+        state_path = base + ".anglerfish-state.json"
+    writer = af.AlertWriter(log_path, jsonl_path, state_path, min_level=min_level)
+    save = not options.get("no-save")
+    db = store_module.Store(options.get("db") or store_module.DEFAULT_PATH) if save else None
+
+    analyzer = af.AnglerfishAnalyzer(since=since)
+    tails = af.load(analyzer, events, sessions)
+    alerts = analyzer.alerts()
+    fresh = writer.write(alerts)
+    sid = None
+    if db is not None:
+        sid, rows, summary = save_siem_session(db, analyzer, alerts)
+
+    by_rule = {}
+    for a in alerts:
+        by_rule.setdefault(a["rule"], {}).setdefault(a["level"], 0)
+        by_rule[a["rule"]][a["level"]] += 1
+    print("Anglerfish SIEM connector")
+    print("  events read:    %s" % "{:,}".format(analyzer.events_read))
+    print("  sessions read:  %s" % "{:,}".format(analyzer.sessions_read))
+    print("  source addresses: %s" % "{:,}".format(len(analyzer.profiles)))
+    if analyzer.first_ts:
+        print("  time range:     %s to %s" % (
+            time.strftime("%Y-%m-%d %H:%M", time.localtime(analyzer.first_ts)),
+            time.strftime("%Y-%m-%d %H:%M", time.localtime(analyzer.last_ts))))
+    print("  alerts:         %s" % "{:,}".format(len(alerts)))
+    for rule in af.RULES:
+        levels = by_rule.get(rule, {})
+        print("    %-24s %6d   %s" % (rule, sum(levels.values()),
+                                     ", ".join("%s %d" % (k.lower(), v)
+                                               for k, v in sorted(levels.items()))))
+    if log_path:
+        print("  new alert lines written to %s: %d" % (log_path, len(fresh)))
+    if jsonl_path:
+        print("  JSONL alerts: %s" % jsonl_path)
+    if sid is not None:
+        print("  saved for the UI as session %d (%s)" % (sid, SIEM_LABEL))
+
+    if not options.get("tail"):
+        if db is not None:
+            db.close()
+        return 0
+
+    print("  tailing for new records every %ds, Ctrl+C to stop" % interval)
+    try:
+        while True:
+            time.sleep(interval)
+            changed = False
+            for kind, tail in tails:
+                for rec in tail.read_new():
+                    if rec is None:
+                        analyzer.bad_lines += 1
+                        continue
+                    if kind == "sessions":
+                        analyzer.add_session(rec)
+                    else:
+                        analyzer.add_event(rec)
+                    changed = True
+            if not changed:
+                continue
+            alerts = analyzer.alerts()
+            fresh = writer.write(alerts)
+            if db is not None:
+                save_siem_session(db, analyzer, alerts)
+            if fresh:
+                print("  %s  %d new alerts" % (time.strftime("%H:%M:%S"), len(fresh)))
+    except KeyboardInterrupt:
+        pass
+    if db is not None:
+        db.close()
+    return 0
+
+
 # ---------------------------------------------------------------------------
 # The browser view
 # ---------------------------------------------------------------------------
@@ -665,7 +979,11 @@ def command_watch(options):
     from trafficanalyzer import server
 
     db_path = options.get("db") or store_module.DEFAULT_PATH
-    port = int(options.get("port") or 8724)
+    try:
+        port = parse_int_option(options, "port", 8724, minimum=1)
+    except OptionError as exc:
+        print(exc)
+        return 2
     host = options.get("host") or "127.0.0.1"
 
     interface = options.get("live")

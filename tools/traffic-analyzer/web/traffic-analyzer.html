@@ -220,7 +220,7 @@
  .pill.critical{background:rgba(251,113,133,.17);color:var(--red)}
  .pill.high{background:rgba(251,191,36,.17);color:var(--amber)}
  .pill.watch{background:rgba(34,211,238,.15);color:var(--cyan)}
- .pill.normal{background:rgba(52,211,153,.15);color:var(--mint)}
+ .rulebadge{display:inline-block;font:600 .68rem/1.5 var(--mono, monospace);padding:0 6px;border-radius:6px;border:1px solid var(--line);color:var(--cyan, #22D3EE);white-space:nowrap}.pill.normal{background:rgba(52,211,153,.15);color:var(--mint)}
 
  /* source browser */
  .filters{display:flex;gap:9px;align-items:center;flex-wrap:wrap;margin-bottom:12px}
@@ -390,6 +390,22 @@
  .foot{color:var(--muted);font-size:.8rem;border-top:1px solid var(--line);padding:16px 0 40px;
    margin-top:8px}
  .foot b{color:var(--text)}
+ .exportbar{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin:-4px 0 12px}
+ .exportlbl{font-family:'JetBrains Mono',monospace;font-size:.7rem;letter-spacing:.12em;
+   text-transform:uppercase;color:var(--muted);margin-right:2px}
+ .xbtn{background:rgba(255,255,255,.04);color:var(--text);border:1px solid var(--line2);
+   border-radius:8px;padding:5px 12px;font:600 .78rem 'JetBrains Mono',monospace;cursor:pointer;
+   transition:border-color .18s,color .18s}
+ .xbtn:hover{border-color:var(--cyan);color:var(--cyan)}
+ .exportnote{color:var(--muted);font-size:.78rem}
+ .blockpanel{border:1px solid var(--line2);border-radius:12px;padding:12px 14px;margin:0 0 14px;
+   background:rgba(255,255,255,.02)}
+ .blockhead{display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap}
+ .blocktabs,.blockactions{display:flex;gap:8px;align-items:center}
+ .blockpanel .sub{margin:8px 0}
+ .blocktext{width:100%;box-sizing:border-box;resize:vertical;background:rgba(0,0,0,.35);
+   color:var(--text);border:1px solid var(--line2);border-radius:8px;padding:10px 12px;
+   font:12.5px/1.55 'JetBrains Mono',monospace}
 </style>
 </head>
 <body>
@@ -413,7 +429,7 @@
   <div class="bar">
     <label class="drop" id="drop">Drop a capture here, or click to choose
       <input type="file" id="file" accept=".pcap,.pcapng,.cap,.dmp,.gz" hidden></label>
-    <button class="quiet" id="examplesBtn">or see what an attack looks like</button>
+    <button class="quiet" id="examplesBtn" style="display:none">or see what an attack looks like</button>
     <select class="sel" id="sessions" style="display:none"></select>
     <button class="btn live" id="liveBtn" style="display:none">Start live capture</button>
     <button class="quiet" id="resetBtn" style="display:none">reset</button>
@@ -564,7 +580,40 @@
         <span class="chip" data-level="high">High</span>
         <span class="chip" data-level="watch">Watch</span>
         <span class="chip" data-level="normal">Normal</span>
+        <select class="sel" id="zoneFilter" title="zone">
+          <option value="">all zones</option><option value="external">external</option>
+          <option value="lan">lan</option><option value="docker">docker</option><option value="local">local</option>
+        </select>
+        <select class="sel" id="ruleFilter" title="rule">
+          <option value="">all rules</option>
+          <option>SESSION.COOKIE.REUSE</option><option>SSRF.IMDS.PROBE</option>
+          <option>SHELL.INTERACTIVE.BAIT</option><option>RECON.LOOT.CHAIN</option>
+          <option>BRUTE.CRED.SPRAY</option><option>C2.BEACON.PERIODIC</option>
+          <option>BRUTE.ADMIN.LOGIN</option><option>FLOOD.TCP.SYN</option>
+          <option>FLOOD.SCAN.PORTSWEEP</option><option>RECON.LOOT.CHAIN</option>
+        </select>
         <span class="count" id="srcCount"></span>
+      </div>
+      <div class="exportbar" id="exportBar">
+        <span class="exportlbl">Export</span>
+        <button class="xbtn" id="exportCsv" type="button" title="Download the addresses in this list as CSV">CSV</button>
+        <button class="xbtn" id="exportJson" type="button" title="Download the analysis summary and hostile addresses as JSON">JSON</button>
+        <button class="xbtn" id="exportBlock" type="button" title="Firewall commands that block the hostile outside addresses">Blocklist</button>
+        <span class="exportnote" id="exportNote" role="status"></span>
+      </div>
+      <div class="blockpanel" id="blockPanel" style="display:none">
+        <div class="blockhead">
+          <div class="blocktabs">
+            <span class="chip on" data-fw="ufw" id="fwUfw">ufw</span>
+            <span class="chip" data-fw="iptables" id="fwIptables">iptables</span>
+          </div>
+          <div class="blockactions">
+            <button class="xbtn" id="blockCopy" type="button">Copy</button>
+            <button class="xbtn" id="blockClose" type="button">Close</button>
+          </div>
+        </div>
+        <p class="sub" id="blockNote"></p>
+        <textarea class="blocktext" id="blockText" readonly spellcheck="false" rows="8"></textarea>
       </div>
       <div id="activeFilter" style="display:none;margin-bottom:10px"></div>
       <div class="scroller" id="srcScroll">
@@ -576,7 +625,7 @@
             <th data-sort="bytes" class="num">Bytes</th>
             <th data-sort="rate" class="num">Rate/s</th>
             <th data-sort="ports" class="num">Ports</th>
-            <th>Protocol</th><th>Network</th><th>Region</th>
+            <th>Protocol</th><th data-sort="rule">Rule</th><th data-sort="zone">Zone / direction</th><th>Network</th><th>Region</th>
           </tr></thead>
           <tbody id="srcBody"></tbody>
         </table>
@@ -702,6 +751,35 @@ const PORT_NAMES = Object.assign({}, SENSITIVE_PORTS, {53:"DNS",123:"NTP",143:"I
   9200:"Elasticsearch",5900:"VNC"});
 // Doors that should never face the open internet.
 const ADMIN_PORTS = new Set([22, 3389, 445, 3306, 5432, 1433, 5900, 23]);
+// Login doors on non standard ports used by honeypots, as in the Python engine.
+const HONEYPOT_LOGIN_PORTS = {2323:"Telnet (alternate)", 2222:"SSH (alternate)", 2121:"FTP (alternate)"};
+const LOGIN_PORTS = new Set([...ADMIN_PORTS, 2323, 2222, 2121]);
+const HONEYPOT_WEB_PORTS = new Set([8080, 8443, 2525]);
+const BEACON_IGNORED_PORTS = new Set([53, 67, 68, 123, 137, 138, 1900, 5353, 5355, 546, 547]);
+const EPHEMERAL_PORT_MIN = 32768;
+const PROBE_MIN_CONNECTIONS = 10;
+const AMPLIFICATION_MIN_BYTES = 468;
+const SENSITIVE_PATH_MARKERS = ["/.env", "/.git", "/staff/loot/", "/.aws", "/wp-config",
+  "/config.php", "/backup", "/.ssh", "/id_rsa", "/actuator/env", "/phpmyadmin",
+  "/server-status", "/etc/passwd", "/vendor/phpunit", "/.svn", "/.ds_store", "/dump.sql"];
+function isSensitivePath(path){
+  const low = (path || "").toLowerCase();
+  return SENSITIVE_PATH_MARKERS.some(m => low.indexOf(m) >= 0);
+}
+function inDocker(ip){
+  if(ip.indexOf(":") >= 0) return false;
+  const p = ip.split(".").map(Number);
+  return p[0] === 172 && p[1] >= 16 && p[1] <= 31;
+}
+function zoneOf(ip, localIps){
+  if((localIps && localIps.has(ip)) || isLoopback(ip)) return "local";
+  if(inDocker(ip)) return "docker";
+  if(isPrivate(ip)) return "lan";
+  return "external";
+}
+function portLabel(port){
+  return SENSITIVE_PORTS[port] || HONEYPOT_LOGIN_PORTS[port] || PORT_NAMES[port] || "a remote access port";
+}
 
 const PROTO_NAMES = {1:"ICMP",6:"TCP",17:"UDP",47:"GRE",50:"ESP",58:"ICMPv6",132:"SCTP"};
 
@@ -732,10 +810,12 @@ for(const [name, blocks] of REGION_BLOCKS){ for(const b of blocks) REGION_LOOKUP
 
 function regionOf(ip){
   if(ip.indexOf(":") >= 0) return regionOfV6(ip);
-  const first = parseInt(ip, 10);
-  if(first === 10 || first === 127 || first === 172 || first === 192 || first === 169)
-    return "private or local";
-  return REGION_LOOKUP[first] || "ARIN (North America)";
+  // Same rules as the Python side: private ranges match isPrivate(), and an
+  // octet that is not in the registry table is unknown, not a guess at ARIN.
+  if(isPrivate(ip)) return "private or local";
+  const first = parseInt(ip.split(".")[0], 10);
+  if(isNaN(first)) return "unknown";
+  return REGION_LOOKUP[first] || "unknown";
 }
 function regionOfV6(ip){
   const low = ip.toLowerCase();
@@ -751,8 +831,56 @@ function regionOfV6(ip){
   if(head >= 0x2c00 && head < 0x2d00) return "AFRINIC (Africa)";
   return "unknown";
 }
+function expandV6(ip){
+  // Expand a compressed IPv6 address to its eight groups, or null if invalid.
+  let text = ip.toLowerCase();
+  const zone = text.indexOf("%");
+  if(zone >= 0) text = text.slice(0, zone);
+  // An embedded IPv4 tail, e.g. ::ffff:192.0.2.1
+  const v4 = text.match(/(\d+)\.(\d+)\.(\d+)\.(\d+)$/);
+  if(v4){
+    const a = v4.slice(1).map(Number);
+    if(a.some(x => x > 255)) return null;
+    text = text.slice(0, v4.index) + ((a[0] << 8) | a[1]).toString(16) + ":" + ((a[2] << 8) | a[3]).toString(16);
+  }
+  const halves = text.split("::");
+  if(halves.length > 2) return null;
+  const left = halves[0] ? halves[0].split(":") : [];
+  const right = halves.length === 2 && halves[1] ? halves[1].split(":") : [];
+  let groups;
+  if(halves.length === 2){
+    const fill = 8 - left.length - right.length;
+    if(fill < 0) return null;
+    groups = left.concat(Array(fill).fill("0"), right);
+  } else {
+    groups = left;
+  }
+  if(groups.length !== 8 || groups.some(g => !/^[0-9a-f]{1,4}$/.test(g))) return null;
+  return groups.map(g => parseInt(g, 16));
+}
+function compressV6(groups){
+  // RFC 5952 style: lowercase hex, longest run of zero groups (2+) becomes "::".
+  let bestStart = -1, bestLen = 0, runStart = -1;
+  for(let i = 0; i <= 8; i++){
+    if(i < 8 && groups[i] === 0){ if(runStart < 0) runStart = i; }
+    else if(runStart >= 0){
+      const len = i - runStart;
+      if(len > bestLen){ bestStart = runStart; bestLen = len; }
+      runStart = -1;
+    }
+  }
+  const hex = groups.map(g => g.toString(16));
+  if(bestLen < 2) return hex.join(":");
+  return hex.slice(0, bestStart).join(":") + "::" + hex.slice(bestStart + bestLen).join(":");
+}
 function networkOf(ip){
-  if(ip.indexOf(":") >= 0) return ip.split(":").slice(0,3).join(":") + "::/48";
+  if(ip.indexOf(":") >= 0){
+    // Expand first. Slicing the compressed text turns 2001:db8::1 into
+    // 2001:db8:::/48, which is not that address's /48.
+    const groups = expandV6(ip);
+    if(!groups) return ip;
+    return compressV6([groups[0], groups[1], groups[2], 0, 0, 0, 0, 0]) + "/48";
+  }
   const parts = ip.split(".");
   if(parts.length !== 4) return ip;
   return parts.slice(0,3).join(".") + ".0/24";
@@ -768,7 +896,7 @@ function isPrivate(ip){
   }
   const p = ip.split(".").map(Number);
   return p[0]===10 || p[0]===127 || (p[0]===172 && p[1]>=16 && p[1]<=31)
-      || (p[0]===192 && p[1]===168) || p[0]===169;
+      || (p[0]===192 && p[1]===168) || (p[0]===169 && p[1]===254);
 }
 function guessInitialTtl(ttl){
   if(ttl <= 64)  return [64,  "Linux, Unix or a phone", 64 - ttl];
@@ -856,6 +984,21 @@ function readPorts(b, pay, end, proto, pkt){
     pkt.sport = (b[pay]<<8)|b[pay+1];
     pkt.dport = (b[pay+2]<<8)|b[pay+3];
     pkt.flags = b[pay+13];
+    if(pay + 20 <= end){
+      const start = pay + (b[pay+12] >> 4) * 4;
+      if(start + 4 <= end){
+        const m = String.fromCharCode(b[start], b[start+1], b[start+2], b[start+3]);
+        if(m === "GET " || m === "POST" || m === "HEAD" || m === "PUT "){
+          let line = "";
+          for(let i = start; i < Math.min(start + 300, end); i++){
+            if(b[i] === 13 || b[i] === 10) break;
+            line += String.fromCharCode(b[i]);
+          }
+          const parts = line.split(" ");
+          if(parts.length >= 2) pkt.http_path = parts[1].split("?")[0].slice(0, 200);
+        }
+      }
+    }
   } else if(proto === 17 && pay + 8 <= end){
     pkt.sport = (b[pay]<<8)|b[pay+1];
     pkt.dport = (b[pay+2]<<8)|b[pay+3];
@@ -991,6 +1134,70 @@ function parseFrame(b, start, length, linkType, stats){
    -------------------------------------------------------------------- */
 function bump(map, key){ map.set(key, (map.get(key) || 0) + 1); }
 
+// Periodic beaconing (C2.BEACON.PERIODIC). Same constants and math as
+// trafficanalyzer/analyse.py, so both engines agree.
+const BEACON_GAP_SECONDS = 1.0;
+const BEACON_MAX_FLOWS = 32;
+const BEACON_KEEP_TIMES = 64;
+const BEACON_MIN_CHECKINS = 6;
+const BEACON_MIN_SPAN = 30.0;
+const BEACON_MIN_MEDIAN = 3.0;
+const BEACON_MAX_JITTER = 0.18;
+
+function trackCheckin(s, ts, p){
+  const key = p.dst + "|" + (p.dport === null || p.dport === undefined ? "none" : p.dport);
+  const flow = s.checkins.get(key);
+  if(!flow){
+    if(s.checkins.size >= BEACON_MAX_FLOWS) return;
+    s.checkins.set(key, { last: ts, times: [ts], dst: p.dst, dport: p.dport });
+    return;
+  }
+  if(ts - flow.last >= BEACON_GAP_SECONDS){
+    flow.times.push(ts);
+    if(flow.times.length > BEACON_KEEP_TIMES) flow.times.splice(0, flow.times.length - BEACON_KEEP_TIMES);
+  }
+  if(ts > flow.last) flow.last = ts;
+}
+
+function medianOf(values){
+  const ordered = values.slice().sort((a,b) => a - b);
+  const n = ordered.length;
+  if(!n) return 0;
+  const mid = Math.floor(n / 2);
+  return n % 2 ? ordered[mid] : (ordered[mid - 1] + ordered[mid]) / 2;
+}
+
+function beaconSentence(beacon){
+  const where = (beacon.dport !== null && beacon.dport !== undefined) ? " to port " + beacon.dport : "";
+  return "checked in" + where + " every ~" + beacon.interval.toFixed(1) + "s with low jitter ("
+    + beacon.checkins + " times), consistent with automated beaconing";
+}
+
+function beaconStats(input){
+  const times = input.slice().sort((a,b) => a - b);
+  if(times.length < BEACON_MIN_CHECKINS) return null;
+  const span = times[times.length - 1] - times[0];
+  if(span < BEACON_MIN_SPAN) return null;
+  const gaps = [];
+  for(let i = 1; i < times.length; i++) gaps.push(times[i] - times[i - 1]);
+  const median = medianOf(gaps);
+  if(median < BEACON_MIN_MEDIAN) return null;
+  const mad = medianOf(gaps.map(g => Math.abs(g - median)));
+  const jitter = 1.4826 * mad / median;
+  if(jitter > BEACON_MAX_JITTER) return null;
+  return { checkins: times.length, interval: median, jitter, span };
+}
+
+function findBeacon(s){
+  let best = null;
+  for(const flow of s.checkins.values()){
+    const stats = beaconStats(flow.times);
+    if(!stats) continue;
+    if(!best || stats.checkins > best.checkins) best = Object.assign({}, stats, { dst: flow.dst, dport: flow.dport });
+  }
+  return best;
+}
+
 function topOf(map){
   let bestKey = null, bestValue = -1;
   for(const [k, v] of map){ if(v > bestValue){ bestValue = v; bestKey = k; } }
@@ -1053,7 +1260,8 @@ class Analyzer {
             sizes:new Map(), ttls:new Map(), targets:new Map(),
             syn:0, ack:0, rst:0, fin:0, otherFlags:0,
             buckets:new Map(), recent:[], pruned:false,
-            family:p.family, fragments:0 };
+            family:p.family, fragments:0,
+            checkins:new Map(), synack:0, probes:0, probePaths:new Map() };
       this.sources.set(p.src, s);
     }
 
@@ -1072,12 +1280,18 @@ class Analyzer {
     const f = p.flags;
     if(f){
       if((f & SYN) && !(f & ACK)) s.syn++;
+      else if((f & SYN) && (f & ACK)) s.synack++;
       else if(f & ACK) s.ack++;
       else if(f & RST) s.rst++;
       else s.otherFlags++;
       if(f & FIN) s.fin++;
     }
+    if(p.http_path && isSensitivePath(p.http_path)){
+      s.probes++;
+      if(s.probePaths.size < 50 || s.probePaths.has(p.http_path.slice(0,120))) bump(s.probePaths, p.http_path.slice(0,120));
+    }
     bump(s.buckets, Math.floor(ts));
+    trackCheckin(s, ts, p);
 
     if(s.recent.length < RECENT_PACKETS){
       s.recent.push({ ts: Math.round(ts*10000)/10000, dst:p.dst, proto:p.proto,
@@ -1106,22 +1320,46 @@ class Analyzer {
     if(this.lastSeen === null || ts > this.lastSeen) this.lastSeen = ts;
   }
 
+  outboundBeacon(ip, s){
+    const zone = zoneOf(ip, this.localIps);
+    if(zone === "external") return null;
+    let best = null;
+    for(const flow of s.checkins.values()){
+      const dport = flow.dport;
+      if(dport === null || dport === undefined || dport >= EPHEMERAL_PORT_MIN || BEACON_IGNORED_PORTS.has(dport)) continue;
+      if(zoneOf(flow.dst, this.localIps) !== "external") continue;
+      const found = beaconStats(flow.times);
+      if(!found) continue;
+      if(best === null || found.checkins > best.checkins) best = Object.assign({}, found, {dst: flow.dst, dport: dport});
+    }
+    return best;
+  }
+
   isConversation(ip, s){
     const outbound = this.sentTo.get(ip) || 0;
     if(outbound < 3) return false;
     // A flood gets answers too. Answers are not agreement.
-    if(s.syn >= 15 && s.ack === 0) return false;
+    if(s.syn >= 15 && s.ack < s.syn / 5) return false;
     const [topDport] = s.dports.size ? topOf(s.dports) : [null];
-    if(topDport !== null && ADMIN_PORTS.has(topDport) && s.syn >= 15) return false;
+    if(topDport !== null && LOGIN_PORTS.has(topDport) && s.syn >= 15) return false;
+    if(s.probes >= 3) return false;
+    if(topDport !== null && HONEYPOT_WEB_PORTS.has(topDport) && s.syn >= PROBE_MIN_CONNECTIONS
+       && ip !== undefined && !isPrivate(ip)) return false;
     if(topDport === 53 && s.packets >= 80 && (s.bytes / s.packets) > 110) return false;
     const [topSport] = s.sports.size ? topOf(s.sports) : [null];
-    if(topSport !== null && AMPLIFIER_PORTS[topSport] && outbound < s.packets * 0.02) return false;
+    if(topSport !== null && AMPLIFIER_PORTS[topSport] && outbound < s.packets * 0.02
+       && (s.bytes / s.packets) >= AMPLIFICATION_MIN_BYTES) return false;
     return true;
   }
 
   score(s, ip){
     // Our own address is not a visitor.
     if(ip !== undefined && this.localIps.has(ip)){
+      const own = this.outboundBeacon(ip, s);
+      if(own){
+        return { level:"high", score:45, reasons:[beaconSentence(own)],
+                 rate: s.packets / Math.max((s.last||0) - (s.first||0), 1.0), isScan:false };
+      }
       return { level:"normal", score:0,
                reasons:["this is this machine's own traffic going out, not somebody sending to you"],
                rate: s.packets / Math.max((s.last||0) - (s.first||0), 1.0), isScan:false };
@@ -1145,10 +1383,14 @@ class Analyzer {
     else if(rate >= 12){ score += 12; reasons.push("sending about "+Math.floor(rate)+" packets a second, busier than a typical visitor"); }
 
     const distinctPorts = s.dports.size;
-    const isScan = s.syn >= 15 && distinctPorts >= 10;
+    const isScan = s.syn >= 15 && distinctPorts >= 10 && s.ack < s.syn / 5;
     if(isScan){
       score += 45;
-      reasons.push("knocked on "+distinctPorts+" different ports without completing a single connection, which is somebody mapping out what you have running rather than flooding you");
+      if(s.ack === 0){
+        reasons.push("knocked on "+distinctPorts+" different ports without completing a single connection, which is somebody mapping out what you have running rather than flooding you");
+      } else {
+        reasons.push("knocked on "+distinctPorts+" different ports while completing almost no connections, which is somebody mapping out what you have running rather than flooding you");
+      }
     } else if(s.syn >= 20 && s.ack === 0 && distinctPorts <= 3){
       score += 40;
       reasons.push("opened "+s.syn+" connections and never completed a single one, all against the same service, which is the signature of a SYN flood");
@@ -1160,8 +1402,11 @@ class Analyzer {
     const [topSport, sportCount] = topOf(s.sports);
     if(topSport !== null && AMPLIFIER_PORTS[topSport] && sportCount > 5){
       const avg = s.bytes / s.packets;
+      const outboundHere = this.sentTo.get(ip) || 0;
+      if(avg >= AMPLIFICATION_MIN_BYTES || (outboundHere < s.packets * 0.02 && avg >= 200)){
       score += 40;
       reasons.push("traffic is arriving from "+AMPLIFIER_PORTS[topSport]+" (port "+topSport+") at an average of "+Math.floor(avg)+" bytes a packet, which means this server is being used to reflect and amplify an attack");
+      }
     }
 
     if(!indoors && s.packets >= 20 && s.sizes.size){
@@ -1187,10 +1432,10 @@ class Analyzer {
     }
 
     // Knocking on a remote access door over and over is password guessing.
-    if(topDportAll !== null && ADMIN_PORTS.has(topDportAll) && s.syn >= 20){
-      score += 35;
+    if(topDportAll !== null && LOGIN_PORTS.has(topDportAll) && s.syn >= 20){
+      score += 40;
       reasons.push("opened " + s.syn + " separate connections to "
-        + (SENSITIVE_PORTS[topDportAll] || "a remote access port")
+        + portLabel(topDportAll)
         + ". Traffic this repetitive against a login is password guessing, not somebody using the service");
     }
 
@@ -1223,6 +1468,27 @@ class Analyzer {
         + "as well, so this is a two way conversation your side started rather than traffic being "
         + "aimed at you");
     }
+    if(s.probes >= 3){
+      score = Math.max(score, 45);
+      const paths = [...s.probePaths.entries()].sort((a,b) => b[1]-a[1]).slice(0,3).map(e => e[0]).join(", ");
+      reasons.push("asked " + s.probes + " times for sensitive files such as " + paths
+        + ", which is somebody looking for credentials and configuration to steal");
+    }
+    if(topDportAll !== null && HONEYPOT_WEB_PORTS.has(topDportAll) && s.syn >= PROBE_MIN_CONNECTIONS
+       && ip !== undefined && !isPrivate(ip) && !this.localIps.has(ip)){
+      score = Math.max(score, 40);
+      reasons.push("opened " + s.syn + " connections to port " + topDportAll
+        + ", far more than a visitor browsing a website");
+    }
+    const brute = topDportAll !== null && LOGIN_PORTS.has(topDportAll) && s.syn >= 20;
+    const beacon = (ip === undefined || brute) ? null : this.outboundBeacon(ip, s);
+    if(beacon){
+      score = Math.max(score, 45);
+      const where = (beacon.dport !== null && beacon.dport !== undefined) ? " to port " + beacon.dport : "";
+      reasons.push("checked in" + where + " every ~" + beacon.interval.toFixed(1)
+        + "s with low jitter (" + beacon.checkins + " times), consistent with automated beaconing");
+    }
+
     if(indoorsNote) reasons.push(indoorsNote);
 
     let level;
@@ -1269,6 +1535,23 @@ class Analyzer {
         syn: s.syn, ack: s.ack, rst: s.rst, family: s.family,
         hostname: this.names[ip] || ""
       };
+      const zone = zoneOf(ip, this.localIps);
+      const tzs = new Set([...s.targets.keys()].map(t => zoneOf(t, this.localIps)));
+      row.zone = zone;
+      row.direction = zone === "external" ? "inbound" : (tzs.has("external") ? "outbound" : "internal");
+      row.probes = s.probes;
+      row.probe_paths = [...s.probePaths.entries()].sort((a,b) => b[1]-a[1]).slice(0,5).map(e => e[0]);
+      {
+        const avg = s.bytes / (s.packets || 1);
+        const outHere = this.sentTo.get(ip) || 0;
+        row.amplified = topSport !== null && !!AMPLIFIER_PORTS[topSport] && (s.sports.get(topSport) || 0) > 5
+          && (avg >= AMPLIFICATION_MIN_BYTES || (outHere < s.packets * 0.02 && avg >= 200));
+      }
+      const bruteRow = topDport !== null && LOGIN_PORTS.has(topDport) && s.syn >= 20;
+      const beacon = bruteRow ? null : this.outboundBeacon(ip, s);
+      row.beacon = !!beacon;
+      row.beacon_interval = beacon ? Math.round(beacon.interval * 1000) / 1000 : null;
+      row.beacon_checkins = beacon ? beacon.checkins : 0;
       row.fingerprint = this.fingerprint(row, s);
       out.push(row);
     }
@@ -1458,22 +1741,41 @@ function describeFingerprint(signature){
 }
 
 function ruleFor(row){
+  if(row.level !== "critical" && row.level !== "high"){
+    if(row.level === "watch") return ["TRAFFIC.WATCH", "worth a look, not clearly hostile"];
+    return ["TRAFFIC.OBSERVED", "ordinary traffic"];
+  }
+  const dport = row.top_dport;
+  const syn = row.syn || 0, ack = row.ack || 0;
   if(row.scan) return ["FLOOD.SCAN.PORTSWEEP",
     "walked across " + (row.ports_touched || 0) + " ports looking for something open"];
-  if(AMPLIFIER_PORTS[row.top_sport]) return [
-    "FLOOD.AMP." + AMPLIFIER_PORTS[row.top_sport].toUpperCase().replace(/ /g, ""),
-    "reflected off a " + AMPLIFIER_PORTS[row.top_sport] + " server, arriving already multiplied"];
-  if(row.syn > 10 && !row.ack) return ["FLOOD.TCP.SYN",
-    "opened " + row.syn + " connections and finished none of them"];
+  if(LOGIN_PORTS.has(dport) && syn >= 20 && ack >= syn / 10)
+    return ["BRUTE.ADMIN.LOGIN", "opened " + syn + " connections to " + portLabel(dport)
+            + ", consistent with password guessing"];
+  if((row.probes || 0) >= 3)
+    return ["RECON.LOOT.CHAIN", "asked " + row.probes + " times for sensitive files ("
+            + ((row.probe_paths || []).join(", ") || "sensitive files") + ")"];
+  if(row.beacon) return ["C2.BEACON.PERIODIC",
+    "checked in every ~" + (row.beacon_interval || 0).toFixed(1) + "s with low jitter ("
+    + (row.beacon_checkins || 0) + " times), consistent with automated beaconing"];
+  const sport = row.top_sport;
+  if(row.amplified && AMPLIFIER_PORTS[sport]) return [
+    "FLOOD.AMP." + AMPLIFIER_PORTS[sport].toUpperCase().replace(/ /g, ""),
+    "reflected off a " + AMPLIFIER_PORTS[sport] + " server, arriving already multiplied"];
+  const packets = row.packets || 0;
+  if(dport === 53 && packets >= 80 && (row.bytes || 0) / packets > 110)
+    return ["EXFIL.DNS.TUNNEL", "sent " + packets.toLocaleString("en-US")
+            + " oversized DNS queries averaging " + Math.floor((row.bytes || 0) / packets) + " bytes each"];
+  if(syn > 10 && ack < syn / 10) return ["FLOOD.TCP.SYN",
+    "opened " + syn + " connections and finished " + (ack ? "almost none" : "none") + " of them"];
   if(row.protocol === "ICMP" || row.protocol === "ICMPv6")
     return ["FLOOD.ICMP.ECHO", "ping traffic sent only to use up bandwidth"];
-  if(row.top_dport === 22 || row.top_dport === 3389 || row.top_dport === 445)
-    return ["PROBE.ADMIN.PORT", "probing " + (SENSITIVE_PORTS[row.top_dport] || "a remote access port")
-            + ", which should not face the internet"];
+  if(dport === 22 || dport === 3389 || dport === 445 || HONEYPOT_LOGIN_PORTS[dport])
+    return ["PROBE.ADMIN.PORT", "probing " + portLabel(dport) + ", which should not face the internet"];
+  if(HONEYPOT_WEB_PORTS.has(dport) && syn >= PROBE_MIN_CONNECTIONS)
+    return ["PROBE.WEB.REPEATED", "opened " + syn + " connections to web port " + dport];
   if(row.protocol === "UDP") return ["FLOOD.UDP.GENERIC", "one way UDP aimed at filling the line"];
-  if(row.level === "critical" || row.level === "high")
-    return ["TRAFFIC.HOSTILE", "behaving unlike a normal visitor"];
-  return ["TRAFFIC.OBSERVED", "ordinary traffic"];
+  return ["TRAFFIC.HOSTILE", "behaving unlike a normal visitor"];
 }
 
 function verdictFor(vectors, hostileCount, hostilePackets, total, hostile, localIps){
@@ -2337,6 +2639,7 @@ async function loadFile(file){
     state.mode = "browser";
     state.sessionId = null;
     stopLive();
+    updatePacketsLink();
     adopt(answer.summary, file.name, (Date.now() - started)/1000);
     return true;
   } catch(err){
@@ -2414,6 +2717,7 @@ async function resetEverything(){
   state.summary = null;
   state.mode = "browser";
   state.sessionId = null;
+  updatePacketsLink();
   state.revealed = null;
   state.loaded = 0;
   state.total = 0;
@@ -2702,7 +3006,9 @@ function renderAll(){
   status.className = "status " + (attack ? (s.hostile_share > 40 ? "bad" : "warn") : "calm");
   status.querySelector("b").textContent = head;
   el("statusText").textContent = attack
-    ? (fmt(s.hostile_packets) + " of " + fmt(s.total_packets) + " packets came from sources that do not behave like visitors.")
+    ? (s.mode === "siem"
+       ? (fmt(s.hostile_sources) + " of " + fmt(s.sources_total) + " addresses matched a high or critical Anglerfish rule.")
+       : (fmt(s.hostile_packets) + " of " + fmt(s.total_packets) + " packets came from sources that do not behave like visitors."))
     : "Nothing here looks like an attack.";
 
   drawTimeline();
@@ -2916,6 +3222,8 @@ async function fetchPage(offset, limit){
     if(state.filter.q) params.set("q", state.filter.q);
     if(state.filter.network) params.set("network", state.filter.network);
     if(state.filter.fingerprint) params.set("fingerprint", state.filter.fingerprint);
+    if(state.filter.zone) params.set("zone", state.filter.zone);
+    if(state.filter.rule) params.set("rule", state.filter.rule);
     const response = await fetch("/api/session/" + state.sessionId + "/sources?" + params);
     const data = await response.json();
     return {total: data.total, rows: data.rows, offset};
@@ -2949,7 +3257,7 @@ async function refreshSources(reset){
     + (state.loaded < state.total ? ", showing " + fmt(state.loaded) : "");
   el("loadMore").style.display = state.loaded < state.total ? "" : "none";
   if(!state.total) el("srcBody").innerHTML =
-    "<tr><td colspan='9' class='empty'>Nothing matches that filter.</td></tr>";
+    "<tr><td colspan='11' class='empty'>Nothing matches that filter.</td></tr>";
 }
 
 function rowHtml(r){
@@ -2964,6 +3272,9 @@ function rowHtml(r){
     + "<td class='num'>" + fmt(r.rate) + "</td>"
     + "<td class='num'>" + fmt(r.ports_touched) + "</td>"
     + "<td>" + esc(r.protocol) + "</td>"
+    + "<td class='mono' style='font-size:.74rem'>" + (r.rule && r.rule !== "TRAFFIC.OBSERVED"
+        ? "<span class='rulebadge'>" + esc(r.rule) + "</span>" : "<span style='color:var(--muted)'>-</span>") + "</td>"
+    + "<td style='font-size:.76rem'>" + esc(r.zone || "") + (r.direction ? "<span style='display:block;color:var(--muted);font-size:.7rem'>" + esc(r.direction) + "</span>" : "") + "</td>"
     + "<td class='mono' style='font-size:.76rem;color:var(--muted)'>" + esc(r.network) + "</td>"
     + "<td style='color:var(--muted);font-size:.78rem'>" + esc(r.region) + "</td></tr>";
 }
@@ -2997,7 +3308,13 @@ async function openIp(ip){
     if(state.mode === "session" && state.serverUp){
       const response = await fetch("/api/session/" + state.sessionId + "/source/" + encodeURIComponent(ip));
       const data = await response.json();
-      detail = data.detail; related = data.related;
+      detail = data.detail; related = data.related; rule = data.rule;
+    } else if(state.mode === "live" && state.serverUp){
+      // A live capture keeps its analysis in the server's memory, not in the
+      // browser, so the worker has nothing to say about these addresses.
+      const response = await fetch("/api/live/source/" + encodeURIComponent(ip), {cache:"no-store"});
+      const data = await response.json();
+      detail = data.detail; related = data.related; rule = data.rule;
     } else {
       const answer = await ask({cmd:"detail", ip});
       detail = answer.detail; related = answer.related; rule = answer.rule;
@@ -3011,6 +3328,47 @@ async function openIp(ip){
     return;
   }
   renderPanel(detail, related || {}, rule);
+}
+
+function siemDetailHtml(s){
+  const list = (pairs) => (pairs || []).map(p => esc(p[0]) + " <span style='color:var(--muted)'>" + fmt(p[1]) + "</span>").join(", ");
+  let h = "<div class='psec'><h4>SIEM connector: " + esc(s.source || "anglerfish") + "</h4>"
+    + "<div>zone " + esc(s.zone || "") + " &middot; direction " + esc(s.direction || "")
+    + " &middot; " + fmt(s.events || 0) + " events &middot; " + fmt(s.sessions || 0) + " sessions</div>";
+  if(s.rules && s.rules.length) h += "<div style='margin-top:6px'>" + s.rules.map(r => "<span class='rulebadge'>" + esc(r) + "</span> ").join("") + "</div>";
+  if(s.alerts && s.alerts.length){
+    h += "<ul style='margin:6px 0 0 16px;padding:0'>" + s.alerts.map(a => "<li><b>" + esc(a.level) + "</b> "
+      + esc(a.rule) + " <span style='color:var(--muted)'>" + esc(a.logged_at) + "</span><br>" + esc(a.message) + "</li>").join("") + "</ul>";
+  }
+  h += "<div style='margin-top:6px;font-size:.8rem'>actor class: " + (list(s.actor_class) || "-")
+    + "<br>intent: " + (list(s.intent) || "-") + "<br>network: " + (list(s.network) || "-")
+    + (s.asn ? "<br>asn: " + esc(s.asn) + " " + esc(s.asn_org || "") : "")
+    + "<br>tags: " + (list(s.tags) || "-") + "</div></div>";
+  if(s.paths && s.paths.length){
+    h += "<div class='psec'><h4>paths requested</h4><table class='tbl'><tbody>"
+      + s.paths.map(p => "<tr><td class='mono' style='word-break:break-all'>" + esc(p[0]) + "</td><td class='num'>" + fmt(p[1]) + "</td></tr>").join("")
+      + "</tbody></table></div>";
+  }
+  if(s.commands && s.commands.length){
+    h += "<div class='psec'><h4>fake shell commands (" + fmt(s.commands.length) + ")</h4><table class='tbl'><tbody>"
+      + s.commands.map(c => "<tr><td class='mono' style='color:var(--muted);white-space:nowrap'>"
+        + esc(new Date((c.at || 0) * 1000).toLocaleString()) + "</td><td class='mono' style='word-break:break-all'>"
+        + esc(c.cmd) + "</td></tr>").join("")
+      + "</tbody></table></div>";
+  }
+  if(s.credentials && s.credentials.length){
+    h += "<div class='psec'><h4>credentials tried</h4><table class='tbl'><tbody>"
+      + s.credentials.map(c => "<tr><td>" + esc(c.service) + "</td><td class='mono'>" + esc(c.username) + "</td><td class='mono'>" + esc(c.password) + "</td></tr>").join("")
+      + "</tbody></table></div>";
+  }
+  if(s.cookies && s.cookies.length){
+    h += "<div class='psec'><h4>LFSESSID cookies</h4><div class='mono' style='word-break:break-all'>" + s.cookies.map(esc).join("<br>") + "</div></div>";
+  }
+  if(s.session_ids && s.session_ids.length){
+    h += "<div class='psec'><h4>sessions</h4><div class='mono' style='font-size:.72rem;color:var(--muted);word-break:break-all'>"
+      + s.session_ids.map(esc).join("<br>") + "</div></div>";
+  }
+  return h;
 }
 
 function renderPanel(d, related, rule){
@@ -3160,6 +3518,10 @@ function renderPanel(d, related, rule){
     + "<div class='mono' style='font-size:.74rem;color:var(--muted);word-break:break-all;"
     + "background:rgba(255,255,255,.03);border:1px solid var(--line);border-radius:8px;padding:8px 10px'>"
     + esc(d.fingerprint) + "</div></div>");
+
+  if(d.siem) parts.splice(1, 0, siemDetailHtml(d.siem));
+  else if(d.zone || d.direction) parts.splice(1, 0, "<div class='psec'><h4>where it sits</h4><div>zone "
+    + esc(d.zone || "unknown") + " &middot; direction " + esc(d.direction || "unknown") + "</div></div>");
 
   el("pBody").innerHTML = parts.join("");
   if(d.timeline && d.timeline.length) drawSpark(d.timeline);
@@ -3670,7 +4032,19 @@ async function detectServer(){
     // it would be a link to nowhere.
     const packetsTab = el("packetsTab");
     if(packetsTab) packetsTab.style.display = "";
-    await loadSessionList();
+    updatePacketsLink();
+    const sessions = await loadSessionList();
+    // Coming back from the packet browser: reopen the capture that was open.
+    // Otherwise, when the SIEM connector has loaded real Anglerfish logs,
+    // open that session so the page starts on real data.
+    let wanted = new URLSearchParams(location.search).get("session");
+    if((!wanted || !/^\d+$/.test(wanted)) && state.siemSession){
+      wanted = String(state.siemSession);
+    }
+    if(wanted && /^\d+$/.test(wanted)){
+      el("sessions").value = wanted;
+      await openSession(wanted);
+    }
   } catch(err){
     state.serverUp = false;
     el("offline").classList.add("on");
@@ -3679,7 +4053,9 @@ async function detectServer(){
 
 async function loadSessionList(){
   const response = await fetch("/api/sessions", {cache:"no-store"});
-  const sessions = (await response.json()).sessions || [];
+  const data = await response.json();
+  const sessions = data.sessions || [];
+  state.siemSession = data.siem_session || null;
   const select = el("sessions");
   select.innerHTML = "<option value=''>saved captures...</option>"
     + sessions.map(s => "<option value='" + s.id + "'>"
@@ -3698,6 +4074,7 @@ async function openSession(id){
   stopLive();
   state.mode = "session";
   state.sessionId = id;
+  updatePacketsLink();
   mapPoints = null;
   adopt(record.summary, record.label, 0);
 }
@@ -3715,6 +4092,7 @@ async function toggleLive(){
     state.live = true;
     state.mode = "live";
     state.sessionId = answer.session_id;
+    updatePacketsLink();
     el("liveBtn").textContent = "Stop live capture";
     showNote("Listening now. The report refreshes every couple of seconds. Everything is being "
       + "written to the database as it happens, so you can come back to it later.");
@@ -3737,6 +4115,9 @@ function stopLive(){
   if(state.liveTimer){ clearInterval(state.liveTimer); state.liveTimer = null; }
   state.live = false;
   el("liveBtn").textContent = "Start live capture";
+  // The stopped capture is saved under the same session id, and its packets
+  // are no longer held, so the link falls back to whatever can be browsed.
+  if(state.mode === "live") updatePacketsLink();
 }
 
 async function pollLive(){
@@ -3778,19 +4159,335 @@ function drawLiveTrace(window){
   el("tlSub").textContent = "packets per second, the last " + window.length + " seconds";
 }
 
+
+/* ---------------------------------------------------------------------
+   Export: CSV, JSON and a firewall blocklist for the sources on screen
+   --------------------------------------------------------------------- */
+const exportState = { fw: "ufw", snippets: { ufw: "", iptables: "" } };
+
+function csvCell(value){
+  let text = value === null || value === undefined ? "" : String(value);
+  // Stop a spreadsheet treating text from a capture as a formula.
+  if(/^[=+\-@\t\r]/.test(text) && isNaN(Number(text))) text = "'" + text;
+  return /[",\n\r]/.test(text) ? '"' + text.replace(/"/g, '""') + '"' : text;
+}
+
+function downloadText(filename, text, type){
+  const blob = new Blob([text], {type: type || "text/plain;charset=utf-8"});
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  setTimeout(() => { URL.revokeObjectURL(url); a.remove(); }, 1000);
+}
+
+function exportBaseName(){
+  const clock = el("clock") ? el("clock").textContent.trim() : "";
+  const name = (clock.split("·")[0] || "capture").trim().replace(/[^A-Za-z0-9._-]+/g, "-").replace(/^-+|-+$/g, "");
+  return "traffic-analyzer-" + (name || "capture");
+}
+
+function exportNote(text){
+  const note = el("exportNote");
+  if(note) note.textContent = text || "";
+}
+
+function rowIsHostile(r){
+  return r.level === "critical" || r.level === "high";
+}
+
+function filterIsActive(){
+  const f = state.filter || {};
+  return (f.level && f.level !== "all") || !!f.q || !!f.network || !!f.fingerprint;
+}
+
+async function sessionRows(params){
+  // The server caps one page at 1000 rows, so walk through every page.
+  const rows = [];
+  let offset = 0;
+  for(;;){
+    const q = new URLSearchParams(Object.assign({offset, limit: 1000}, params));
+    const response = await fetch("/api/session/" + state.sessionId + "/sources?" + q);
+    const data = await response.json();
+    const page = data.rows || [];
+    rows.push(...page);
+    offset += page.length;
+    if(!page.length || offset >= (data.total || 0)) break;
+  }
+  return rows;
+}
+
+async function allRowsForExport(filtered){
+  if(state.mode === "session" && state.serverUp){
+    const params = {order: (state.filter && state.filter.order) || "score"};
+    if(filtered){
+      if(state.filter.level && state.filter.level !== "all") params.level = state.filter.level;
+      if(state.filter.q) params.q = state.filter.q;
+      if(state.filter.network) params.network = state.filter.network;
+      if(state.filter.fingerprint) params.fingerprint = state.filter.fingerprint;
+    }
+    const rows = await sessionRows(params);
+    // Saved rows do not carry their reasons or rule, so fill those in.
+    // One at a time. Asking for every address at once made the server's single
+    // SQLite connection answer some requests with another request's result.
+    for(const r of rows.filter(rowIsHostile)){
+      try {
+        const response = await fetch("/api/session/" + state.sessionId + "/source/" + encodeURIComponent(r.ip));
+        if(!response.ok) continue;
+        const data = await response.json();
+        r.reasons = (data.detail && data.detail.reasons) || [];
+        if(data.rule) r.rule = data.rule[0];
+      } catch(err){ /* leave reasons empty rather than fail the export */ }
+    }
+    return rows;
+  }
+  if(state.mode === "live"){
+    let rows = (state.summary && state.summary.sources) || [];
+    if(filtered && state.filter){
+      const f = state.filter;
+      if(f.level && f.level !== "all") rows = rows.filter(r => r.level === f.level);
+      if(f.network) rows = rows.filter(r => r.network === f.network);
+      if(f.q){
+        const needle = f.q.toLowerCase();
+        rows = rows.filter(r => [r.ip, r.hostname, r.region, r.network].some(v => (v || "").toLowerCase().includes(needle)));
+      }
+    }
+    return rows.slice();
+  }
+  const request = filtered ? Object.assign({}, state.filter) : {level: "all", order: "score"};
+  const answer = await ask(Object.assign({cmd: "page", offset: 0, limit: 1000000}, request));
+  return (answer.page && answer.page.rows) || [];
+}
+
+async function ruleNamesFor(rows){
+  const names = {};
+  if(state.mode === "browser"){
+    const alerts = (await ask({cmd: "alerts", limit: 1000000})).alerts || [];
+    alerts.forEach(a => { names[a.ip] = a.rule; });
+  }
+  rows.forEach(r => {
+    if(r.rule) names[r.ip] = r.rule;
+    else if(!names[r.ip] && (r.level === "critical" || r.level === "high")) names[r.ip] = "TRAFFIC.HOSTILE";
+  });
+  return names;
+}
+
+async function exportCsv(){
+  if(!state.summary){ exportNote("Load a capture first."); return; }
+  try {
+    const filtered = filterIsActive();
+    let rows = await allRowsForExport(filtered);
+    // With no filter on, the useful list is the hostile addresses.
+    if(!filtered) rows = rows.filter(rowIsHostile);
+    const rules = await ruleNamesFor(rows);
+    const header = ["ip","level","score","rule","packets","bytes","rate","protocol","top_dport","region","reasons"];
+    const lines = [header.join(",")];
+    rows.forEach(r => {
+      lines.push([r.ip, r.level, r.score, rules[r.ip] || "", r.packets, r.bytes, r.rate,
+                  r.protocol, r.top_dport === undefined ? "" : r.top_dport, r.region,
+                  (r.reasons || []).join(" | ")].map(csvCell).join(","));
+    });
+    downloadText(exportBaseName() + "-sources.csv", lines.join("\r\n") + "\r\n", "text/csv;charset=utf-8");
+    exportNote("CSV downloaded: " + fmt(rows.length) + (filtered ? " addresses matching the current filter." : " hostile addresses."));
+  } catch(err){
+    exportNote("Could not build the CSV: " + err.message);
+  }
+}
+
+async function exportJson(){
+  if(!state.summary){ exportNote("Load a capture first."); return; }
+  try {
+    const rows = (await allRowsForExport(false)).filter(rowIsHostile);
+    const rules = await ruleNamesFor(rows);
+    const hostile = rows.map(r => ({
+      ip: r.ip, level: r.level, score: r.score, rule: rules[r.ip] || "",
+      packets: r.packets, bytes: r.bytes, rate: r.rate, protocol: r.protocol,
+      top_dport: r.top_dport === undefined ? null : r.top_dport, region: r.region,
+      network: r.network, reasons: r.reasons || []
+    }));
+    const payload = {
+      tool: "traffic-analyzer",
+      exported_at: new Date().toISOString(),
+      summary: state.summary,
+      hostile_sources: hostile
+    };
+    downloadText(exportBaseName() + "-report.json", JSON.stringify(payload, null, 2) + "\n", "application/json;charset=utf-8");
+    exportNote("JSON downloaded: summary and " + fmt(hostile.length) + " hostile addresses.");
+  } catch(err){
+    exportNote("Could not build the JSON: " + err.message);
+  }
+}
+
+function parseIpv4(ip){
+  const parts = ip.split(".");
+  if(parts.length !== 4) return null;
+  const out = [];
+  for(const part of parts){
+    if(!/^\d{1,3}$/.test(part)) return null;
+    if(part.length > 1 && part[0] === "0") return null;
+    const n = Number(part);
+    if(n > 255) return null;
+    out.push(n);
+  }
+  return out;
+}
+
+function validIpv6(ip){
+  if(!/^[0-9A-Fa-f:.]+$/.test(ip) || ip.indexOf(":") < 0) return false;
+  if((ip.match(/::/g) || []).length > 1) return false;
+  let text = ip;
+  const v4 = text.match(/(\d+\.\d+\.\d+\.\d+)$/);
+  if(v4){
+    if(!parseIpv4(v4[1])) return false;
+    text = text.slice(0, v4.index) + "0:0";
+  } else if(text.endsWith(":") && !text.endsWith("::")) {
+    return false;
+  }
+  const halves = text.split("::");
+  const left = halves[0] ? halves[0].split(":") : [];
+  const right = halves.length === 2 && halves[1] ? halves[1].split(":") : [];
+  const groups = left.concat(right);
+  if(groups.some(g => !/^[0-9A-Fa-f]{1,4}$/.test(g))) return false;
+  const count = groups.length;
+  return halves.length === 2 ? count < 8 : count === 8;
+}
+
+function blockSkipReason(ip){
+  // Why an address must not go into a blocklist, or "" if it can.
+  if(typeof ip !== "string" || !ip) return "invalid";
+  if(ip.indexOf(":") >= 0){
+    if(!validIpv6(ip)) return "invalid";
+    const low = ip.toLowerCase();
+    if(low === "::1" || low === "0:0:0:0:0:0:0:1") return "private";
+    if(low === "::") return "private";
+    if(/^fe[89ab]/.test(low)) return "private";          // fe80::/10 link local
+    if(/^f[cd]/.test(low)) return "private";             // fc00::/7 unique local
+    if(low.startsWith("ff")) return "private";            // multicast
+    const mapped = low.match(/^(?:::ffff:|0:0:0:0:0:ffff:)(\d+\.\d+\.\d+\.\d+)$/);
+    if(mapped) return blockSkipReason(mapped[1]);        // IPv4 inside IPv6
+    return "";
+  }
+  const p = parseIpv4(ip);
+  if(!p) return "invalid";
+  if(p[0] === 10 || p[0] === 127 || (p[0] === 172 && p[1] >= 16 && p[1] <= 31)
+     || (p[0] === 192 && p[1] === 168) || (p[0] === 169 && p[1] === 254)) return "private";
+  if(p[0] === 0 || p[0] >= 224) return "private";        // unspecified, multicast, reserved
+  return "";
+}
+
+function buildBlocklist(rows){
+  const block = [], skippedPrivate = [], skippedInvalid = [];
+  const seen = new Set();
+  rows.filter(rowIsHostile).forEach(r => {
+    if(seen.has(r.ip)) return;
+    seen.add(r.ip);
+    const why = blockSkipReason(r.ip);
+    if(why === "private") skippedPrivate.push(r.ip);
+    else if(why === "invalid") skippedInvalid.push(r.ip);
+    else block.push(r.ip);
+  });
+  block.sort();
+  const head = "# traffic-analyzer blocklist: " + block.length + " hostile outside address"
+    + (block.length === 1 ? "" : "es") + ". Review before applying.";
+  const ufw = [head].concat(block.map(ip => "ufw deny from " + ip + " to any"));
+  const ipt = [head].concat(block.map(ip => (ip.indexOf(":") >= 0 ? "ip6tables" : "iptables")
+    + " -I INPUT -s " + ip + " -j DROP"));
+  return { block, skippedPrivate, skippedInvalid, ufw: ufw.join("\n"), iptables: ipt.join("\n") };
+}
+
+function showBlockSnippet(){
+  el("blockText").value = exportState.snippets[exportState.fw] || "";
+  el("fwUfw").classList.toggle("on", exportState.fw === "ufw");
+  el("fwIptables").classList.toggle("on", exportState.fw === "iptables");
+}
+
+async function openBlocklist(){
+  if(!state.summary){ exportNote("Load a capture first."); return; }
+  try {
+    const rows = await allRowsForExport(false);
+    const result = buildBlocklist(rows);
+    exportState.snippets = { ufw: result.ufw, iptables: result.iptables };
+    const notes = [fmt(result.block.length) + " hostile outside addresses."];
+    if(result.skippedPrivate.length){
+      const sample = result.skippedPrivate.slice(0, 4).join(", ")
+        + (result.skippedPrivate.length > 4 ? ", ..." : "");
+      notes.push("Skipped " + result.skippedPrivate.length + " private, loopback, link-local or "
+        + "multicast address" + (result.skippedPrivate.length === 1 ? "" : "es")
+        + " (" + sample + ") so you do not lock out your own network.");
+    }
+    if(result.skippedInvalid.length){
+      notes.push("Skipped " + result.skippedInvalid.length + " that did not look like a valid IP address.");
+    }
+    el("blockNote").textContent = notes.join(" ");
+    showBlockSnippet();
+    el("blockPanel").style.display = "";
+    exportNote("");
+  } catch(err){
+    exportNote("Could not build the blocklist: " + err.message);
+  }
+}
+
+async function copyBlocklist(){
+  const text = el("blockText").value;
+  let ok = false;
+  try {
+    if(navigator.clipboard && window.isSecureContext){
+      await navigator.clipboard.writeText(text);
+      ok = true;
+    }
+  } catch(err){ ok = false; }
+  if(!ok){
+    const area = el("blockText");
+    area.focus();
+    area.select();
+    try { ok = document.execCommand("copy"); } catch(err){ ok = false; }
+  }
+  el("blockCopy").textContent = ok ? "Copied" : "Select and copy";
+  setTimeout(() => { el("blockCopy").textContent = "Copy"; }, 1800);
+}
+
+function wireExports(){
+  if(!el("exportBar")) return;
+  el("exportCsv").onclick = exportCsv;
+  el("exportJson").onclick = exportJson;
+  el("exportBlock").onclick = openBlocklist;
+  el("blockClose").onclick = () => { el("blockPanel").style.display = "none"; };
+  el("blockCopy").onclick = copyBlocklist;
+  el("fwUfw").onclick = () => { exportState.fw = "ufw"; showBlockSnippet(); };
+  el("fwIptables").onclick = () => { exportState.fw = "iptables"; showBlockSnippet(); };
+  // Handy for tests and for anybody scripting the page.
+  window.__exports = { buildBlocklist, blockSkipReason, csvCell, allRowsForExport };
+}
+
+
 /* ---------------------------------------------------------------------
    Wiring
    --------------------------------------------------------------------- */
+function updatePacketsLink(){
+  // Carry whichever saved capture (or live session) is open into the packet
+  // browser, so it shows those packets rather than saying nothing is loaded.
+  const packetsTab = el("packetsTab");
+  if(!packetsTab) return;
+  const useSession = state.serverUp && state.sessionId && (state.mode === "session" || state.mode === "live");
+  packetsTab.setAttribute("href", useSession ? "/packets?session=" + encodeURIComponent(state.sessionId) : "/packets");
+}
+
 function currentView(){
   const on = document.querySelector(".tab.on");
   return on ? on.dataset.view : "report";
 }
 
 function wire(){
+  wireExports();
   /* tabs */
   el("tabs").addEventListener("click", (event) => {
     const tab = event.target.closest(".tab");
     if(!tab) return;
+    // The Packets tab is a link to another page, not a view on this one.
+    // Treating it as a view looked up "v-undefined" and threw.
+    if(!tab.dataset.view) return;
     document.querySelectorAll(".tab").forEach(t => t.classList.remove("on"));
     tab.classList.add("on");
     document.querySelectorAll(".view").forEach(v => v.classList.remove("on"));
@@ -3931,6 +4628,14 @@ detectServer();
 
 buildExamples();
 showEmpty();
+
+/* SIEM connector filters: zone and rule */
+(function(){
+  const z = document.getElementById("zoneFilter");
+  const r = document.getElementById("ruleFilter");
+  if(z) z.onchange = () => { state.filter = state.filter || {}; state.filter.zone = z.value || null; refreshSources(true); };
+  if(r) r.onchange = () => { state.filter = state.filter || {}; state.filter.rule = r.value || null; refreshSources(true); };
+})();
 
 </script>
 </body>

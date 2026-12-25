@@ -235,6 +235,7 @@ async function loadFile(file){
     state.mode = "browser";
     state.sessionId = null;
     stopLive();
+    updatePacketsLink();
     adopt(answer.summary, file.name, (Date.now() - started)/1000);
     return true;
   } catch(err){
@@ -312,6 +313,7 @@ async function resetEverything(){
   state.summary = null;
   state.mode = "browser";
   state.sessionId = null;
+  updatePacketsLink();
   state.revealed = null;
   state.loaded = 0;
   state.total = 0;
@@ -600,7 +602,9 @@ function renderAll(){
   status.className = "status " + (attack ? (s.hostile_share > 40 ? "bad" : "warn") : "calm");
   status.querySelector("b").textContent = head;
   el("statusText").textContent = attack
-    ? (fmt(s.hostile_packets) + " of " + fmt(s.total_packets) + " packets came from sources that do not behave like visitors.")
+    ? (s.mode === "siem"
+       ? (fmt(s.hostile_sources) + " of " + fmt(s.sources_total) + " addresses matched a high or critical Anglerfish rule.")
+       : (fmt(s.hostile_packets) + " of " + fmt(s.total_packets) + " packets came from sources that do not behave like visitors."))
     : "Nothing here looks like an attack.";
 
   drawTimeline();
@@ -814,6 +818,8 @@ async function fetchPage(offset, limit){
     if(state.filter.q) params.set("q", state.filter.q);
     if(state.filter.network) params.set("network", state.filter.network);
     if(state.filter.fingerprint) params.set("fingerprint", state.filter.fingerprint);
+    if(state.filter.zone) params.set("zone", state.filter.zone);
+    if(state.filter.rule) params.set("rule", state.filter.rule);
     const response = await fetch("/api/session/" + state.sessionId + "/sources?" + params);
     const data = await response.json();
     return {total: data.total, rows: data.rows, offset};
@@ -847,7 +853,7 @@ async function refreshSources(reset){
     + (state.loaded < state.total ? ", showing " + fmt(state.loaded) : "");
   el("loadMore").style.display = state.loaded < state.total ? "" : "none";
   if(!state.total) el("srcBody").innerHTML =
-    "<tr><td colspan='9' class='empty'>Nothing matches that filter.</td></tr>";
+    "<tr><td colspan='11' class='empty'>Nothing matches that filter.</td></tr>";
 }
 
 function rowHtml(r){
@@ -862,6 +868,9 @@ function rowHtml(r){
     + "<td class='num'>" + fmt(r.rate) + "</td>"
     + "<td class='num'>" + fmt(r.ports_touched) + "</td>"
     + "<td>" + esc(r.protocol) + "</td>"
+    + "<td class='mono' style='font-size:.74rem'>" + (r.rule && r.rule !== "TRAFFIC.OBSERVED"
+        ? "<span class='rulebadge'>" + esc(r.rule) + "</span>" : "<span style='color:var(--muted)'>-</span>") + "</td>"
+    + "<td style='font-size:.76rem'>" + esc(r.zone || "") + (r.direction ? "<span style='display:block;color:var(--muted);font-size:.7rem'>" + esc(r.direction) + "</span>" : "") + "</td>"
     + "<td class='mono' style='font-size:.76rem;color:var(--muted)'>" + esc(r.network) + "</td>"
     + "<td style='color:var(--muted);font-size:.78rem'>" + esc(r.region) + "</td></tr>";
 }
@@ -895,7 +904,13 @@ async function openIp(ip){
     if(state.mode === "session" && state.serverUp){
       const response = await fetch("/api/session/" + state.sessionId + "/source/" + encodeURIComponent(ip));
       const data = await response.json();
-      detail = data.detail; related = data.related;
+      detail = data.detail; related = data.related; rule = data.rule;
+    } else if(state.mode === "live" && state.serverUp){
+      // A live capture keeps its analysis in the server's memory, not in the
+      // browser, so the worker has nothing to say about these addresses.
+      const response = await fetch("/api/live/source/" + encodeURIComponent(ip), {cache:"no-store"});
+      const data = await response.json();
+      detail = data.detail; related = data.related; rule = data.rule;
     } else {
       const answer = await ask({cmd:"detail", ip});
       detail = answer.detail; related = answer.related; rule = answer.rule;
@@ -909,6 +924,47 @@ async function openIp(ip){
     return;
   }
   renderPanel(detail, related || {}, rule);
+}
+
+function siemDetailHtml(s){
+  const list = (pairs) => (pairs || []).map(p => esc(p[0]) + " <span style='color:var(--muted)'>" + fmt(p[1]) + "</span>").join(", ");
+  let h = "<div class='psec'><h4>SIEM connector: " + esc(s.source || "anglerfish") + "</h4>"
+    + "<div>zone " + esc(s.zone || "") + " &middot; direction " + esc(s.direction || "")
+    + " &middot; " + fmt(s.events || 0) + " events &middot; " + fmt(s.sessions || 0) + " sessions</div>";
+  if(s.rules && s.rules.length) h += "<div style='margin-top:6px'>" + s.rules.map(r => "<span class='rulebadge'>" + esc(r) + "</span> ").join("") + "</div>";
+  if(s.alerts && s.alerts.length){
+    h += "<ul style='margin:6px 0 0 16px;padding:0'>" + s.alerts.map(a => "<li><b>" + esc(a.level) + "</b> "
+      + esc(a.rule) + " <span style='color:var(--muted)'>" + esc(a.logged_at) + "</span><br>" + esc(a.message) + "</li>").join("") + "</ul>";
+  }
+  h += "<div style='margin-top:6px;font-size:.8rem'>actor class: " + (list(s.actor_class) || "-")
+    + "<br>intent: " + (list(s.intent) || "-") + "<br>network: " + (list(s.network) || "-")
+    + (s.asn ? "<br>asn: " + esc(s.asn) + " " + esc(s.asn_org || "") : "")
+    + "<br>tags: " + (list(s.tags) || "-") + "</div></div>";
+  if(s.paths && s.paths.length){
+    h += "<div class='psec'><h4>paths requested</h4><table class='tbl'><tbody>"
+      + s.paths.map(p => "<tr><td class='mono' style='word-break:break-all'>" + esc(p[0]) + "</td><td class='num'>" + fmt(p[1]) + "</td></tr>").join("")
+      + "</tbody></table></div>";
+  }
+  if(s.commands && s.commands.length){
+    h += "<div class='psec'><h4>fake shell commands (" + fmt(s.commands.length) + ")</h4><table class='tbl'><tbody>"
+      + s.commands.map(c => "<tr><td class='mono' style='color:var(--muted);white-space:nowrap'>"
+        + esc(new Date((c.at || 0) * 1000).toLocaleString()) + "</td><td class='mono' style='word-break:break-all'>"
+        + esc(c.cmd) + "</td></tr>").join("")
+      + "</tbody></table></div>";
+  }
+  if(s.credentials && s.credentials.length){
+    h += "<div class='psec'><h4>credentials tried</h4><table class='tbl'><tbody>"
+      + s.credentials.map(c => "<tr><td>" + esc(c.service) + "</td><td class='mono'>" + esc(c.username) + "</td><td class='mono'>" + esc(c.password) + "</td></tr>").join("")
+      + "</tbody></table></div>";
+  }
+  if(s.cookies && s.cookies.length){
+    h += "<div class='psec'><h4>LFSESSID cookies</h4><div class='mono' style='word-break:break-all'>" + s.cookies.map(esc).join("<br>") + "</div></div>";
+  }
+  if(s.session_ids && s.session_ids.length){
+    h += "<div class='psec'><h4>sessions</h4><div class='mono' style='font-size:.72rem;color:var(--muted);word-break:break-all'>"
+      + s.session_ids.map(esc).join("<br>") + "</div></div>";
+  }
+  return h;
 }
 
 function renderPanel(d, related, rule){
@@ -1058,6 +1114,10 @@ function renderPanel(d, related, rule){
     + "<div class='mono' style='font-size:.74rem;color:var(--muted);word-break:break-all;"
     + "background:rgba(255,255,255,.03);border:1px solid var(--line);border-radius:8px;padding:8px 10px'>"
     + esc(d.fingerprint) + "</div></div>");
+
+  if(d.siem) parts.splice(1, 0, siemDetailHtml(d.siem));
+  else if(d.zone || d.direction) parts.splice(1, 0, "<div class='psec'><h4>where it sits</h4><div>zone "
+    + esc(d.zone || "unknown") + " &middot; direction " + esc(d.direction || "unknown") + "</div></div>");
 
   el("pBody").innerHTML = parts.join("");
   if(d.timeline && d.timeline.length) drawSpark(d.timeline);
@@ -1568,7 +1628,19 @@ async function detectServer(){
     // it would be a link to nowhere.
     const packetsTab = el("packetsTab");
     if(packetsTab) packetsTab.style.display = "";
-    await loadSessionList();
+    updatePacketsLink();
+    const sessions = await loadSessionList();
+    // Coming back from the packet browser: reopen the capture that was open.
+    // Otherwise, when the SIEM connector has loaded real Anglerfish logs,
+    // open that session so the page starts on real data.
+    let wanted = new URLSearchParams(location.search).get("session");
+    if((!wanted || !/^\d+$/.test(wanted)) && state.siemSession){
+      wanted = String(state.siemSession);
+    }
+    if(wanted && /^\d+$/.test(wanted)){
+      el("sessions").value = wanted;
+      await openSession(wanted);
+    }
   } catch(err){
     state.serverUp = false;
     el("offline").classList.add("on");
@@ -1577,7 +1649,9 @@ async function detectServer(){
 
 async function loadSessionList(){
   const response = await fetch("/api/sessions", {cache:"no-store"});
-  const sessions = (await response.json()).sessions || [];
+  const data = await response.json();
+  const sessions = data.sessions || [];
+  state.siemSession = data.siem_session || null;
   const select = el("sessions");
   select.innerHTML = "<option value=''>saved captures...</option>"
     + sessions.map(s => "<option value='" + s.id + "'>"
@@ -1596,6 +1670,7 @@ async function openSession(id){
   stopLive();
   state.mode = "session";
   state.sessionId = id;
+  updatePacketsLink();
   mapPoints = null;
   adopt(record.summary, record.label, 0);
 }
@@ -1613,6 +1688,7 @@ async function toggleLive(){
     state.live = true;
     state.mode = "live";
     state.sessionId = answer.session_id;
+    updatePacketsLink();
     el("liveBtn").textContent = "Stop live capture";
     showNote("Listening now. The report refreshes every couple of seconds. Everything is being "
       + "written to the database as it happens, so you can come back to it later.");
@@ -1635,6 +1711,9 @@ function stopLive(){
   if(state.liveTimer){ clearInterval(state.liveTimer); state.liveTimer = null; }
   state.live = false;
   el("liveBtn").textContent = "Start live capture";
+  // The stopped capture is saved under the same session id, and its packets
+  // are no longer held, so the link falls back to whatever can be browsed.
+  if(state.mode === "live") updatePacketsLink();
 }
 
 async function pollLive(){
@@ -1676,19 +1755,335 @@ function drawLiveTrace(window){
   el("tlSub").textContent = "packets per second, the last " + window.length + " seconds";
 }
 
+
+/* ---------------------------------------------------------------------
+   Export: CSV, JSON and a firewall blocklist for the sources on screen
+   --------------------------------------------------------------------- */
+const exportState = { fw: "ufw", snippets: { ufw: "", iptables: "" } };
+
+function csvCell(value){
+  let text = value === null || value === undefined ? "" : String(value);
+  // Stop a spreadsheet treating text from a capture as a formula.
+  if(/^[=+\-@\t\r]/.test(text) && isNaN(Number(text))) text = "'" + text;
+  return /[",\n\r]/.test(text) ? '"' + text.replace(/"/g, '""') + '"' : text;
+}
+
+function downloadText(filename, text, type){
+  const blob = new Blob([text], {type: type || "text/plain;charset=utf-8"});
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  setTimeout(() => { URL.revokeObjectURL(url); a.remove(); }, 1000);
+}
+
+function exportBaseName(){
+  const clock = el("clock") ? el("clock").textContent.trim() : "";
+  const name = (clock.split("·")[0] || "capture").trim().replace(/[^A-Za-z0-9._-]+/g, "-").replace(/^-+|-+$/g, "");
+  return "traffic-analyzer-" + (name || "capture");
+}
+
+function exportNote(text){
+  const note = el("exportNote");
+  if(note) note.textContent = text || "";
+}
+
+function rowIsHostile(r){
+  return r.level === "critical" || r.level === "high";
+}
+
+function filterIsActive(){
+  const f = state.filter || {};
+  return (f.level && f.level !== "all") || !!f.q || !!f.network || !!f.fingerprint;
+}
+
+async function sessionRows(params){
+  // The server caps one page at 1000 rows, so walk through every page.
+  const rows = [];
+  let offset = 0;
+  for(;;){
+    const q = new URLSearchParams(Object.assign({offset, limit: 1000}, params));
+    const response = await fetch("/api/session/" + state.sessionId + "/sources?" + q);
+    const data = await response.json();
+    const page = data.rows || [];
+    rows.push(...page);
+    offset += page.length;
+    if(!page.length || offset >= (data.total || 0)) break;
+  }
+  return rows;
+}
+
+async function allRowsForExport(filtered){
+  if(state.mode === "session" && state.serverUp){
+    const params = {order: (state.filter && state.filter.order) || "score"};
+    if(filtered){
+      if(state.filter.level && state.filter.level !== "all") params.level = state.filter.level;
+      if(state.filter.q) params.q = state.filter.q;
+      if(state.filter.network) params.network = state.filter.network;
+      if(state.filter.fingerprint) params.fingerprint = state.filter.fingerprint;
+    }
+    const rows = await sessionRows(params);
+    // Saved rows do not carry their reasons or rule, so fill those in.
+    // One at a time. Asking for every address at once made the server's single
+    // SQLite connection answer some requests with another request's result.
+    for(const r of rows.filter(rowIsHostile)){
+      try {
+        const response = await fetch("/api/session/" + state.sessionId + "/source/" + encodeURIComponent(r.ip));
+        if(!response.ok) continue;
+        const data = await response.json();
+        r.reasons = (data.detail && data.detail.reasons) || [];
+        if(data.rule) r.rule = data.rule[0];
+      } catch(err){ /* leave reasons empty rather than fail the export */ }
+    }
+    return rows;
+  }
+  if(state.mode === "live"){
+    let rows = (state.summary && state.summary.sources) || [];
+    if(filtered && state.filter){
+      const f = state.filter;
+      if(f.level && f.level !== "all") rows = rows.filter(r => r.level === f.level);
+      if(f.network) rows = rows.filter(r => r.network === f.network);
+      if(f.q){
+        const needle = f.q.toLowerCase();
+        rows = rows.filter(r => [r.ip, r.hostname, r.region, r.network].some(v => (v || "").toLowerCase().includes(needle)));
+      }
+    }
+    return rows.slice();
+  }
+  const request = filtered ? Object.assign({}, state.filter) : {level: "all", order: "score"};
+  const answer = await ask(Object.assign({cmd: "page", offset: 0, limit: 1000000}, request));
+  return (answer.page && answer.page.rows) || [];
+}
+
+async function ruleNamesFor(rows){
+  const names = {};
+  if(state.mode === "browser"){
+    const alerts = (await ask({cmd: "alerts", limit: 1000000})).alerts || [];
+    alerts.forEach(a => { names[a.ip] = a.rule; });
+  }
+  rows.forEach(r => {
+    if(r.rule) names[r.ip] = r.rule;
+    else if(!names[r.ip] && (r.level === "critical" || r.level === "high")) names[r.ip] = "TRAFFIC.HOSTILE";
+  });
+  return names;
+}
+
+async function exportCsv(){
+  if(!state.summary){ exportNote("Load a capture first."); return; }
+  try {
+    const filtered = filterIsActive();
+    let rows = await allRowsForExport(filtered);
+    // With no filter on, the useful list is the hostile addresses.
+    if(!filtered) rows = rows.filter(rowIsHostile);
+    const rules = await ruleNamesFor(rows);
+    const header = ["ip","level","score","rule","packets","bytes","rate","protocol","top_dport","region","reasons"];
+    const lines = [header.join(",")];
+    rows.forEach(r => {
+      lines.push([r.ip, r.level, r.score, rules[r.ip] || "", r.packets, r.bytes, r.rate,
+                  r.protocol, r.top_dport === undefined ? "" : r.top_dport, r.region,
+                  (r.reasons || []).join(" | ")].map(csvCell).join(","));
+    });
+    downloadText(exportBaseName() + "-sources.csv", lines.join("\r\n") + "\r\n", "text/csv;charset=utf-8");
+    exportNote("CSV downloaded: " + fmt(rows.length) + (filtered ? " addresses matching the current filter." : " hostile addresses."));
+  } catch(err){
+    exportNote("Could not build the CSV: " + err.message);
+  }
+}
+
+async function exportJson(){
+  if(!state.summary){ exportNote("Load a capture first."); return; }
+  try {
+    const rows = (await allRowsForExport(false)).filter(rowIsHostile);
+    const rules = await ruleNamesFor(rows);
+    const hostile = rows.map(r => ({
+      ip: r.ip, level: r.level, score: r.score, rule: rules[r.ip] || "",
+      packets: r.packets, bytes: r.bytes, rate: r.rate, protocol: r.protocol,
+      top_dport: r.top_dport === undefined ? null : r.top_dport, region: r.region,
+      network: r.network, reasons: r.reasons || []
+    }));
+    const payload = {
+      tool: "traffic-analyzer",
+      exported_at: new Date().toISOString(),
+      summary: state.summary,
+      hostile_sources: hostile
+    };
+    downloadText(exportBaseName() + "-report.json", JSON.stringify(payload, null, 2) + "\n", "application/json;charset=utf-8");
+    exportNote("JSON downloaded: summary and " + fmt(hostile.length) + " hostile addresses.");
+  } catch(err){
+    exportNote("Could not build the JSON: " + err.message);
+  }
+}
+
+function parseIpv4(ip){
+  const parts = ip.split(".");
+  if(parts.length !== 4) return null;
+  const out = [];
+  for(const part of parts){
+    if(!/^\d{1,3}$/.test(part)) return null;
+    if(part.length > 1 && part[0] === "0") return null;
+    const n = Number(part);
+    if(n > 255) return null;
+    out.push(n);
+  }
+  return out;
+}
+
+function validIpv6(ip){
+  if(!/^[0-9A-Fa-f:.]+$/.test(ip) || ip.indexOf(":") < 0) return false;
+  if((ip.match(/::/g) || []).length > 1) return false;
+  let text = ip;
+  const v4 = text.match(/(\d+\.\d+\.\d+\.\d+)$/);
+  if(v4){
+    if(!parseIpv4(v4[1])) return false;
+    text = text.slice(0, v4.index) + "0:0";
+  } else if(text.endsWith(":") && !text.endsWith("::")) {
+    return false;
+  }
+  const halves = text.split("::");
+  const left = halves[0] ? halves[0].split(":") : [];
+  const right = halves.length === 2 && halves[1] ? halves[1].split(":") : [];
+  const groups = left.concat(right);
+  if(groups.some(g => !/^[0-9A-Fa-f]{1,4}$/.test(g))) return false;
+  const count = groups.length;
+  return halves.length === 2 ? count < 8 : count === 8;
+}
+
+function blockSkipReason(ip){
+  // Why an address must not go into a blocklist, or "" if it can.
+  if(typeof ip !== "string" || !ip) return "invalid";
+  if(ip.indexOf(":") >= 0){
+    if(!validIpv6(ip)) return "invalid";
+    const low = ip.toLowerCase();
+    if(low === "::1" || low === "0:0:0:0:0:0:0:1") return "private";
+    if(low === "::") return "private";
+    if(/^fe[89ab]/.test(low)) return "private";          // fe80::/10 link local
+    if(/^f[cd]/.test(low)) return "private";             // fc00::/7 unique local
+    if(low.startsWith("ff")) return "private";            // multicast
+    const mapped = low.match(/^(?:::ffff:|0:0:0:0:0:ffff:)(\d+\.\d+\.\d+\.\d+)$/);
+    if(mapped) return blockSkipReason(mapped[1]);        // IPv4 inside IPv6
+    return "";
+  }
+  const p = parseIpv4(ip);
+  if(!p) return "invalid";
+  if(p[0] === 10 || p[0] === 127 || (p[0] === 172 && p[1] >= 16 && p[1] <= 31)
+     || (p[0] === 192 && p[1] === 168) || (p[0] === 169 && p[1] === 254)) return "private";
+  if(p[0] === 0 || p[0] >= 224) return "private";        // unspecified, multicast, reserved
+  return "";
+}
+
+function buildBlocklist(rows){
+  const block = [], skippedPrivate = [], skippedInvalid = [];
+  const seen = new Set();
+  rows.filter(rowIsHostile).forEach(r => {
+    if(seen.has(r.ip)) return;
+    seen.add(r.ip);
+    const why = blockSkipReason(r.ip);
+    if(why === "private") skippedPrivate.push(r.ip);
+    else if(why === "invalid") skippedInvalid.push(r.ip);
+    else block.push(r.ip);
+  });
+  block.sort();
+  const head = "# traffic-analyzer blocklist: " + block.length + " hostile outside address"
+    + (block.length === 1 ? "" : "es") + ". Review before applying.";
+  const ufw = [head].concat(block.map(ip => "ufw deny from " + ip + " to any"));
+  const ipt = [head].concat(block.map(ip => (ip.indexOf(":") >= 0 ? "ip6tables" : "iptables")
+    + " -I INPUT -s " + ip + " -j DROP"));
+  return { block, skippedPrivate, skippedInvalid, ufw: ufw.join("\n"), iptables: ipt.join("\n") };
+}
+
+function showBlockSnippet(){
+  el("blockText").value = exportState.snippets[exportState.fw] || "";
+  el("fwUfw").classList.toggle("on", exportState.fw === "ufw");
+  el("fwIptables").classList.toggle("on", exportState.fw === "iptables");
+}
+
+async function openBlocklist(){
+  if(!state.summary){ exportNote("Load a capture first."); return; }
+  try {
+    const rows = await allRowsForExport(false);
+    const result = buildBlocklist(rows);
+    exportState.snippets = { ufw: result.ufw, iptables: result.iptables };
+    const notes = [fmt(result.block.length) + " hostile outside addresses."];
+    if(result.skippedPrivate.length){
+      const sample = result.skippedPrivate.slice(0, 4).join(", ")
+        + (result.skippedPrivate.length > 4 ? ", ..." : "");
+      notes.push("Skipped " + result.skippedPrivate.length + " private, loopback, link-local or "
+        + "multicast address" + (result.skippedPrivate.length === 1 ? "" : "es")
+        + " (" + sample + ") so you do not lock out your own network.");
+    }
+    if(result.skippedInvalid.length){
+      notes.push("Skipped " + result.skippedInvalid.length + " that did not look like a valid IP address.");
+    }
+    el("blockNote").textContent = notes.join(" ");
+    showBlockSnippet();
+    el("blockPanel").style.display = "";
+    exportNote("");
+  } catch(err){
+    exportNote("Could not build the blocklist: " + err.message);
+  }
+}
+
+async function copyBlocklist(){
+  const text = el("blockText").value;
+  let ok = false;
+  try {
+    if(navigator.clipboard && window.isSecureContext){
+      await navigator.clipboard.writeText(text);
+      ok = true;
+    }
+  } catch(err){ ok = false; }
+  if(!ok){
+    const area = el("blockText");
+    area.focus();
+    area.select();
+    try { ok = document.execCommand("copy"); } catch(err){ ok = false; }
+  }
+  el("blockCopy").textContent = ok ? "Copied" : "Select and copy";
+  setTimeout(() => { el("blockCopy").textContent = "Copy"; }, 1800);
+}
+
+function wireExports(){
+  if(!el("exportBar")) return;
+  el("exportCsv").onclick = exportCsv;
+  el("exportJson").onclick = exportJson;
+  el("exportBlock").onclick = openBlocklist;
+  el("blockClose").onclick = () => { el("blockPanel").style.display = "none"; };
+  el("blockCopy").onclick = copyBlocklist;
+  el("fwUfw").onclick = () => { exportState.fw = "ufw"; showBlockSnippet(); };
+  el("fwIptables").onclick = () => { exportState.fw = "iptables"; showBlockSnippet(); };
+  // Handy for tests and for anybody scripting the page.
+  window.__exports = { buildBlocklist, blockSkipReason, csvCell, allRowsForExport };
+}
+
+
 /* ---------------------------------------------------------------------
    Wiring
    --------------------------------------------------------------------- */
+function updatePacketsLink(){
+  // Carry whichever saved capture (or live session) is open into the packet
+  // browser, so it shows those packets rather than saying nothing is loaded.
+  const packetsTab = el("packetsTab");
+  if(!packetsTab) return;
+  const useSession = state.serverUp && state.sessionId && (state.mode === "session" || state.mode === "live");
+  packetsTab.setAttribute("href", useSession ? "/packets?session=" + encodeURIComponent(state.sessionId) : "/packets");
+}
+
 function currentView(){
   const on = document.querySelector(".tab.on");
   return on ? on.dataset.view : "report";
 }
 
 function wire(){
+  wireExports();
   /* tabs */
   el("tabs").addEventListener("click", (event) => {
     const tab = event.target.closest(".tab");
     if(!tab) return;
+    // The Packets tab is a link to another page, not a view on this one.
+    // Treating it as a view looked up "v-undefined" and threw.
+    if(!tab.dataset.view) return;
     document.querySelectorAll(".tab").forEach(t => t.classList.remove("on"));
     tab.classList.add("on");
     document.querySelectorAll(".view").forEach(v => v.classList.remove("on"));
@@ -1829,3 +2224,11 @@ detectServer();
 
 buildExamples();
 showEmpty();
+
+/* SIEM connector filters: zone and rule */
+(function(){
+  const z = document.getElementById("zoneFilter");
+  const r = document.getElementById("ruleFilter");
+  if(z) z.onchange = () => { state.filter = state.filter || {}; state.filter.zone = z.value || null; refreshSources(true); };
+  if(r) r.onchange = () => { state.filter = state.filter || {}; state.filter.rule = r.value || null; refreshSources(true); };
+})();

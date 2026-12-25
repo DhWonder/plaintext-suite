@@ -1,0 +1,176 @@
+apiVersion: 1
+# Anglerfish SIEM alert rules (Grafana-managed, Loki datasource uid P8E80F9AEF21F6940)
+groups:
+  - orgId: 1
+    name: anglerfish-siem
+    folder: Anglerfish
+    interval: 1m
+    rules:
+      - uid: anglerfish-targeted-activity
+        title: Anglerfish targeted candidate activity
+        condition: C
+        for: 0s
+        noDataState: OK
+        execErrState: Error
+        isPaused: false
+        labels:
+          severity: high
+          source: anglerfish
+        annotations:
+          summary: Targeted candidate or high-value bait activity on the Anglerfish decoy in the last 15 minutes.
+          description: "Lines in the last 15m tagged actor_class=targeted_candidate, or carrying decoy_themed_creds / bait_privesc. Value: {{ $values.A }}"
+          dashboard: /d/anglerfish-tags/anglerfish-traffic-tags
+        data:
+          - refId: A
+            relativeTimeRange:
+              from: 900
+              to: 0
+            datasourceUid: P8E80F9AEF21F6940
+            model:
+              refId: A
+              datasource:
+                type: loki
+                uid: P8E80F9AEF21F6940
+              expr: 'sum(count_over_time({job="anglerfish"} |~ "\"actor_class\": \"targeted_candidate\"|decoy_themed_creds|bait_privesc" [15m]))'
+              queryType: instant
+              instant: true
+              range: false
+              editorMode: code
+              intervalMs: 60000
+              maxDataPoints: 43200
+          - refId: C
+            relativeTimeRange:
+              from: 0
+              to: 0
+            datasourceUid: __expr__
+            model:
+              refId: C
+              type: threshold
+              expression: A
+              datasource:
+                type: __expr__
+                uid: __expr__
+              conditions:
+                - evaluator:
+                    type: gt
+                    params: [0]
+                  operator:
+                    type: and
+                  query:
+                    params: [A]
+                  reducer:
+                    type: last
+                    params: []
+                  type: query
+
+      - uid: anglerfish-botnet-burst
+        title: Anglerfish botnet / malware campaign burst
+        condition: C
+        for: 0s
+        noDataState: OK
+        execErrState: Error
+        isPaused: false
+        labels:
+          severity: medium
+          source: anglerfish
+        annotations:
+          summary: Botnet-tagged traffic burst on the Anglerfish decoy (more than 20 lines in 5 minutes).
+          description: "actor_class=botnet lines in the last 5m. Normal background is ~0-4 per 5m (p99 = 4); bursts reach thousands. Value: {{ $values.A }}"
+        data:
+          - refId: A
+            relativeTimeRange:
+              from: 300
+              to: 0
+            datasourceUid: P8E80F9AEF21F6940
+            model:
+              refId: A
+              datasource:
+                type: loki
+                uid: P8E80F9AEF21F6940
+              expr: 'sum(count_over_time({job="anglerfish", actor_class="botnet"}[5m]))'
+              queryType: instant
+              instant: true
+              range: false
+              editorMode: code
+              intervalMs: 60000
+              maxDataPoints: 43200
+          - refId: C
+            relativeTimeRange:
+              from: 0
+              to: 0
+            datasourceUid: __expr__
+            model:
+              refId: C
+              type: threshold
+              expression: A
+              datasource:
+                type: __expr__
+                uid: __expr__
+              conditions:
+                - evaluator:
+                    type: gt
+                    params: [20]
+                  operator:
+                    type: and
+                  query:
+                    params: [A]
+                  reducer:
+                    type: last
+                    params: []
+                  type: query
+
+      - uid: traffic-analyzer-hostile-alert
+        title: traffic-analyzer critical/high alert
+        condition: C
+        for: 0s
+        noDataState: OK
+        execErrState: Error
+        isPaused: false
+        labels:
+          severity: high
+          source: traffic-analyzer
+        annotations:
+          summary: traffic-analyzer flagged a hostile source (CRITICAL or HIGH) in the last 15 minutes.
+          description: "traffic-analyzer alert lines with level CRITICAL or HIGH in the last 15m (rules like FLOOD.TCP.SYN, FLOOD.AMP.DNS, FLOOD.SCAN.PORTSWEEP). Value: {{ $values.A }}"
+        data:
+          - refId: A
+            relativeTimeRange:
+              from: 900
+              to: 0
+            datasourceUid: P8E80F9AEF21F6940
+            model:
+              refId: A
+              datasource:
+                type: loki
+                uid: P8E80F9AEF21F6940
+              expr: 'sum(count_over_time({job="traffic-analyzer", level=~"CRITICAL|HIGH"}[15m]))'
+              queryType: instant
+              instant: true
+              range: false
+              editorMode: code
+              intervalMs: 60000
+              maxDataPoints: 43200
+          - refId: C
+            relativeTimeRange:
+              from: 0
+              to: 0
+            datasourceUid: __expr__
+            model:
+              refId: C
+              type: threshold
+              expression: A
+              datasource:
+                type: __expr__
+                uid: __expr__
+              conditions:
+                - evaluator:
+                    type: gt
+                    params: [0]
+                  operator:
+                    type: and
+                  query:
+                    params: [A]
+                  reducer:
+                    type: last
+                    params: []
+                  type: query

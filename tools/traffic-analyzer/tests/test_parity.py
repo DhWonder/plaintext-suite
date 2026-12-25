@@ -26,7 +26,11 @@ sys.path.insert(0, ROOT)
 from trafficanalyzer import analyse, capture
 
 CAPTURES = os.path.join(HERE, "captures")
-PAGE = os.path.abspath(os.path.join(ROOT, "..", "..", "website", "traffic-analyzer.html"))
+_PAGE_CANDIDATES = [
+    os.path.abspath(os.path.join(ROOT, "web", "traffic-analyzer.html")),
+    os.path.abspath(os.path.join(ROOT, "..", "..", "website", "traffic-analyzer.html")),
+]
+PAGE = next((p for p in _PAGE_CANDIDATES if os.path.exists(p)), _PAGE_CANDIDATES[0])
 
 FILES = ["classic.pcap", "bigendian.pcap", "nanosecond.pcap", "classic.pcap.gz",
          "modern.pcapng", "modern.pcapng.gz", "simpleblocks.pcapng", "ipv6.pcapng",

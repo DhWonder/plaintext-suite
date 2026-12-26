@@ -28,7 +28,6 @@ MASTER = os.path.join(HERE, "notify.py")
 
 COPIES = [
     "../traffic-analyzer/trafficanalyzer/notify.py",
-    "../decoy-house/decoyhouse/notify.py",
     "../email-checker/emailchecker/notify.py",
     "../domain-checker/notify.py",
     "../backup-checker/notify.py",

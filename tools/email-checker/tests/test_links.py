@@ -176,6 +176,40 @@ def main():
     finally:
         links.check_all = original
 
+    links._usable_cache = {}
+
+    def resolver_failed(name, timeout=None):
+        if name.startswith("dbltest.com."):
+            return ["127.0.1.2"]
+        if name.startswith("test.multi.surbl.org"):
+            return ["127.0.0.2"]
+        return links.LOOKUP_FAILED
+
+    missed = links.blocklist(
+        "anything.example", "Spamhaus DBL", "dbl.spamhaus.org", "dbltest.com",
+        links.SPAMHAUS_REFUSALS, "listed", resolver=resolver_failed)
+    failures += check("a resolver failure is not reported as not listed",
+                      missed.get("lookup_failed") is True
+                      and "does not list it" not in missed["why"]
+                      and "could not check" in missed["why"].lower())
+    links._usable_cache = {}
+
+    import socket
+    original = socket.gethostbyname_ex
+    try:
+        def timed_out(name):
+            raise socket.timeout("timed out")
+        socket.gethostbyname_ex = timed_out
+        failures += check("a timeout is not 'not listed'",
+                          links._resolve("example.test") is links.LOOKUP_FAILED)
+        def again(name):
+            raise socket.gaierror(socket.EAI_AGAIN, "temporary failure")
+        socket.gethostbyname_ex = again
+        failures += check("EAI_AGAIN is not 'not listed'",
+                          links._resolve("example.test") is links.LOOKUP_FAILED)
+    finally:
+        socket.gethostbyname_ex = original
+
     print()
     if failures:
         print("%d checks failed." % failures)

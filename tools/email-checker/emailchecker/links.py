@@ -116,16 +116,44 @@ def domains_in(links, limit=8):
 # ---------------------------------------------------------------------------
 # One source at a time. Each returns the same shape, and none of them raise.
 # ---------------------------------------------------------------------------
+
+class _LookupFailed(object):
+    """A timeout or a temporary resolver error. Not 'this name is not listed'."""
+
+    def __repr__(self):
+        return "LOOKUP_FAILED"
+
+
+LOOKUP_FAILED = _LookupFailed()
+
+
+def _name_is_missing(exc):
+    """True only for a confirmed missing name.
+
+    socket.gaierror is a subclass of OSError. A bare OSError handler would
+    treat EAI_AGAIN and a timeout as 'not listed', which they are not.
+    """
+    code = getattr(exc, "errno", None)
+    missing = []
+    for name in ("EAI_NONAME", "EAI_NODATA"):
+        value = getattr(socket, name, None)
+        if value is not None:
+            missing.append(value)
+    return code in missing
+
+
 def _resolve(name, timeout=TIMEOUT):
     """This machine's own resolver, not a public one: the lists block those."""
     previous = socket.getdefaulttimeout()
     try:
         socket.setdefaulttimeout(timeout)
         return socket.gethostbyname_ex(name)[2]
-    except socket.gaierror:
-        return None                      # no such name: not listed
+    except socket.gaierror as exc:
+        if _name_is_missing(exc):
+            return None                  # confirmed missing name: not listed
+        return LOOKUP_FAILED             # EAI_AGAIN and the like are not "not listed"
     except OSError:
-        return None
+        return LOOKUP_FAILED             # timeout. gaierror is an OSError, so this is the rest
     finally:
         socket.setdefaulttimeout(previous)
 
@@ -137,7 +165,11 @@ def _list_usable(zone, test_name, refusals, timeout=TIMEOUT, resolver=None):
     resolver = resolver or _resolve
     if zone in _usable_cache:
         return _usable_cache[zone]
-    answers = resolver("%s.%s" % (test_name, zone), timeout) or []
+    answers = resolver("%s.%s" % (test_name, zone), timeout)
+    if answers is LOOKUP_FAILED:
+        _usable_cache[zone] = LOOKUP_FAILED
+        return LOOKUP_FAILED
+    answers = answers or []
     good = [a for a in answers if a.startswith("127.") and a not in refusals]
     _usable_cache[zone] = bool(good)
     return _usable_cache[zone]
@@ -148,13 +180,24 @@ def blocklist(domain, name, zone, test_name, refusals, meaning, timeout=TIMEOUT,
     """A domain blocklist, asked the way a mail server asks."""
     resolver = resolver or _resolve
 
-    if not _list_usable(zone, test_name, refusals, timeout, resolver):
+    usable = _list_usable(zone, test_name, refusals, timeout, resolver)
+    if usable is LOOKUP_FAILED:
+        return {"source": name, "ok": False, "known": False, "lookup_failed": True,
+                "why": ("Could not check %s: the lookup failed (a timeout or a "
+                        "temporary resolver error). That is not the same as the "
+                        "domain being clean." % name)}
+    if not usable:
         return {"source": name, "ok": False, "known": False, "unusable": True,
                 "why": ("%s would not answer its own test lookup from this machine. "
                         "These lists refuse queries through a big public resolver, so "
                         "this says nothing about the domain." % name)}
 
     answers = resolver("%s.%s" % (domain, zone), timeout)
+    if answers is LOOKUP_FAILED:
+        return {"source": name, "ok": False, "known": False, "lookup_failed": True,
+                "why": ("Could not check %s: the lookup failed (a timeout or a "
+                        "temporary resolver error). That is not the same as the "
+                        "domain being clean." % name)}
     if answers is None:
         return {"source": name, "ok": True, "known": False,
                 "why": "%s does not list it." % name}
@@ -308,6 +351,7 @@ def combine(domain, results):
     """Cross the sources into one level and one sentence."""
     answered = [r for r in results if r.get("ok")]
     unusable = [r for r in results if r.get("unusable")]
+    failed = [r for r in results if r.get("lookup_failed")]
     bad = [r for r in answered if r.get("known")]
     listed = [r for r in bad if r.get("source") in ("Spamhaus DBL", "SURBL", "VirusTotal")]
     fresh = next((r for r in answered
@@ -334,7 +378,7 @@ def combine(domain, results):
             "unusable": [r["source"] for r in unusable],
             "bad_count": len(bad),
             "bad_sources": [r["source"] for r in bad],
-            "verdict": _verdict(level, domain, listed, fresh, old, answered),
+            "verdict": _verdict(level, domain, listed, fresh, old, answered, failed),
             "weight": _weight(level)}
 
 
@@ -344,8 +388,16 @@ def _weight(level):
             "established": 0, "clean": 0, "unknown": 0}.get(level, 0)
 
 
-def _verdict(level, domain, listed, fresh, old, answered):
+def _verdict(level, domain, listed, fresh, old, answered, failed=None):
     who = ", ".join(r["source"] for r in listed)
+    failed = failed or []
+
+    if level in ("established", "clean") and failed:
+        names = ", ".join(r["source"] for r in failed)
+        return ("Could not check",
+                "Could not check %s, so nothing here says whether %s is clean. "
+                "A timeout or a temporary resolver error is not a clean result."
+                % (names, domain))
 
     if level == "unknown":
         return ("Could not check",

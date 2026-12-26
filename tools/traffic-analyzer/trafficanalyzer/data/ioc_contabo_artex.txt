@@ -1,0 +1,65 @@
+# Known infrastructure IOC list for INFRA.KNOWN.CLUSTER.
+# One IP per line; '#' starts a comment. Loaded at runtime by the Anglerfish connector.
+# Override the path with the ANGLERFISH_IOC_FILE environment variable.
+#
+# Core group (42): mail nodes of the operator domains, plus newer nodes.
+# mail.scjingg
+45.81.5.26
+45.81.5.27
+# mail.scjyhy
+45.81.5.51
+45.81.5.52
+45.81.5.53
+45.81.5.54
+45.81.5.56
+45.81.5.57
+45.81.5.58
+45.81.5.59
+45.81.5.60
+45.81.5.61
+# mail.scwjzx
+77.216.168.162
+77.216.168.176
+77.216.168.178
+77.216.168.179
+77.216.168.180
+77.216.168.181
+77.216.168.182
+77.216.168.184
+77.216.168.185
+77.216.168.186
+# mail.scktyg
+77.216.169.55
+77.216.169.59
+77.216.169.60
+77.216.169.61
+77.216.169.63
+77.216.169.64
+77.216.169.65
+77.216.169.66
+77.216.169.67
+77.216.169.68
+# mail.firemeadow (original nodes)
+45.81.4.140
+45.81.4.141
+45.81.4.142
+45.81.4.143
+45.81.4.144
+# mail.firemeadow (nodes added later, listed in DNS and SPF)
+169.58.218.180
+169.58.220.136
+169.58.227.97
+169.58.251.174
+13.140.202.30
+#
+# Credential-handoff fleet (10): mail.fldeiltyreminder, likely the same operator.
+157.173.120.96
+169.58.33.75
+169.58.33.76
+169.58.33.77
+169.58.22.64
+169.58.19.101
+169.58.20.26
+212.47.64.39
+13.140.144.247
+13.140.189.148

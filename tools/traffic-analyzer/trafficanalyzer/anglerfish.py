@@ -1,4 +1,4 @@
-"""
+r"""
 Anglerfish honeypot logs as a SIEM source for traffic-analyzer.
 
 The packet engine watches a network card. This module watches the honeypot's
@@ -15,7 +15,9 @@ the fields a SIEM needs to join and sort them:
     logged_at   that same time, local, as "YYYY-MM-DD HH:MM:SS"
     level       CRITICAL / HIGH / WATCH
     rule        SESSION.COOKIE.REUSE, SSRF.IMDS.PROBE, SHELL.INTERACTIVE.BAIT,
-                RECON.LOOT.CHAIN, BRUTE.CRED.SPRAY
+                RECON.LOOT.CHAIN, BRUTE.CRED.SPRAY, SHELL.LLM.AGENT,
+                CRED.BAIT.HANDOFF, PROXY.POOL.ROTATION, SHELL.EVASION,
+                RECON.CT.THEMED, INFRA.KNOWN.CLUSTER
     ip/src_ip   the source address
     source      "anglerfish"
     zone        "external"
@@ -31,8 +33,31 @@ SHELL.INTERACTIVE.BAIT fake_shell entries in a session's bait_events
 RECON.LOOT.CHAIN       probes or downloads of /.env, /.git, /staff/loot/,
                        backups and planted credential files
 BRUTE.CRED.SPRAY       many login attempts from one address against one service
+SHELL.LLM.AGENT        fake-shell commands from one address in sub-second bursts
+                       separated by 15-90 s pauses (an agent thinking between
+                       steps), or honeypot sanity checks such as reading an
+                       obviously missing path or repeating "echo test123"/"help"
+CRED.BAIT.HANDOFF      a planted bait credential file is read by one address and
+                       the bait credential is then tried by a different address
+                       within 30 minutes
+PROXY.POOL.ROTATION    the same User-Agent (and JA3, when a TLS handshake from
+                       that address is logged nearby) from 15 or more distinct
+                       ASNs within 30 minutes
+SHELL.EVASION          fake-shell commands that hide what they do: \${IFS} or
+                       $IFS, ?/*/[] globs inside a path, base64 decoded into a
+                       shell, hex or octal escapes
+RECON.CT.THEMED        login attempts whose username or password is built from
+                       the decoy's own brand name (tagged *_themed_creds by the
+                       enrichment step)
+INFRA.KNOWN.CLUSTER    any activity from an address on the IOC list in
+                       data/ioc_contabo_artex.txt
+
+Bait credential values are deployment specific, so CRED.BAIT.HANDOFF reads them
+from a JSON config outside the repository (ANGLERFISH_DETECT_CONFIG, default
+~/.config/traffic-analyzer/anglerfish-detect.json) and stays off without one.
 """
 
+import bisect
 import json
 import os
 import re
@@ -43,7 +68,9 @@ SOURCE = "anglerfish"
 DEFAULT_LOG_DIR = os.path.expanduser("~/grafana-loki/logs")
 
 RULES = ("SESSION.COOKIE.REUSE", "SSRF.IMDS.PROBE", "SHELL.INTERACTIVE.BAIT",
-         "RECON.LOOT.CHAIN", "BRUTE.CRED.SPRAY")
+         "RECON.LOOT.CHAIN", "BRUTE.CRED.SPRAY", "CRED.BAIT.HANDOFF",
+         "SHELL.LLM.AGENT", "INFRA.KNOWN.CLUSTER", "SHELL.EVASION",
+         "PROXY.POOL.ROTATION", "RECON.CT.THEMED")
 
 COOKIE_RE = re.compile(r"LFSESSID=([0-9A-Za-z_-]{6,128})")
 IMDS_MARKERS = ("169.254.169.254", "latest/meta-data", "latest/api/token",
@@ -61,6 +88,79 @@ COOKIE_MIN_IPS = 3
 SPRAY_MIN_ATTEMPTS = 10
 SPRAY_HIGH_ATTEMPTS = 50
 LOOT_CHAIN_DISTINCT = 3
+
+DATA_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data")
+DEFAULT_IOC_FILE = os.path.join(DATA_DIR, "ioc_contabo_artex.txt")
+DEFAULT_DETECT_CONFIG = os.path.expanduser(
+    "~/.config/traffic-analyzer/anglerfish-detect.json")
+
+# SHELL.LLM.AGENT
+AGENT_BURST_GAP = 1.0          # seconds: commands this close belong to one burst
+AGENT_PAUSE_MIN = 15.0         # seconds: a pause between bursts
+AGENT_PAUSE_MAX = 90.0
+AGENT_MIN_COMMANDS = 8
+AGENT_MIN_BURST_GAPS = 3
+AGENT_MIN_PAUSES = 2
+AGENT_MIN_CHECKS = 2
+AGENT_SANITY_RE = re.compile(
+    r"nonexist|does_?not_?exist|not_?a_?real|/no_?such_?file|"
+    r"^\s*(?:echo|printf)\s+[']?test[0-9]*[']?\s*$|^\s*help\s*$",
+    re.IGNORECASE)
+
+# CRED.BAIT.HANDOFF
+HANDOFF_WINDOW = 1800.0
+BAIT_READ_KINDS = {"bait_bak_download", "bait_js_leak", "bait_zip_download"}
+
+# PROXY.POOL.ROTATION
+PROXY_WINDOW = 1800.0
+PROXY_MIN_ASNS = 15
+PROXY_JA3_SLACK = 120.0
+
+# SHELL.EVASION
+EVASION_PATTERNS = (
+    ("IFS splitting", re.compile(r"\$\{?IFS\}?")),
+    # A ? or [...] wildcard inside a path token; a plain trailing * (ls dir/*) is
+    # ordinary use and is not counted.
+    ("glob in path", re.compile(r"(?:^|\s|=)[^\s;|&]*[/.][^\s;|&]*\?|"
+                                r"(?:^|\s|=)/?\?[^\s;|&]*/|"
+                                r"(?:^|\s|=)[^\s;|&]*/[^\s;|&]*\[[^\]]+\]")),
+    ("base64 to shell", re.compile(r"base64\s+(?:-d|--decode|-D)\b[^\n]*\|\s*"
+                                   r"(?:/\S+/)?(?:ba|z|da)?sh\b|"
+                                   r"\|\s*base64\s+(?:-d|--decode)\b[^\n]*\|\s*"
+                                   r"(?:/\S+/)?(?:ba)?sh\b")),
+    ("hex/octal escapes", re.compile(r"\\x[0-9a-fA-F]{2}\\x[0-9a-fA-F]{2}|"
+                                     r"\\[0-7]{3}\\[0-7]{3}|"
+                                     r"\$'\\(?:x[0-9a-fA-F]{2}|[0-7]{2,3})|"
+                                     r"echo\s+-e\s+.*\\(?:x[0-9a-fA-F]{2}|[0-7]{2,3})")),
+)
+
+THEMED_TAG_SUFFIX = "_themed_creds"
+
+
+def load_ioc_list(path=None):
+    """Addresses from an IOC file: one per line, '#' starts a comment."""
+    path = path or os.environ.get("ANGLERFISH_IOC_FILE") or DEFAULT_IOC_FILE
+    ips = set()
+    try:
+        with open(path, encoding="utf-8") as fh:
+            for line in fh:
+                item = line.split("#", 1)[0].strip()
+                if item:
+                    ips.add(item)
+    except OSError:
+        pass
+    return ips
+
+
+def load_detect_config(path=None):
+    """Deployment-specific bait values for CRED.BAIT.HANDOFF (may be absent)."""
+    path = path or os.environ.get("ANGLERFISH_DETECT_CONFIG") or DEFAULT_DETECT_CONFIG
+    try:
+        with open(path, encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
 
 
 def _local_stamp(ts):
@@ -119,9 +219,25 @@ class _IpProfile(object):
 class AnglerfishAnalyzer(object):
     """Accumulates Anglerfish records and turns them into alerts and sources."""
 
-    def __init__(self, since=None, until=None):
+    def __init__(self, since=None, until=None, ioc_path=None, detect_config=None):
         self.since = since
         self.until = until
+        self.ioc_ips = load_ioc_list(ioc_path)
+        cfg = load_detect_config() if detect_config is None else detect_config
+        self.bait_creds = []
+        for item in cfg.get("bait_credentials") or []:
+            if isinstance(item, dict) and (item.get("username") or item.get("password")):
+                self.bait_creds.append((str(item.get("username") or ""),
+                                        str(item.get("password") or "")))
+        self.bait_paths = set(str(p) for p in cfg.get("bait_credential_paths") or [])
+        self.ioc_hits = {}
+        self.shell_cmds = defaultdict(list)     # ip -> [(at, cmd)]
+        self.bait_reads = []                    # (at, ip, path)
+        self.bait_uses = {}                     # (ip, second, user, pass) -> (at, ip, service, user)
+        self.http_obs = {}                      # (ip, second, ua) -> [ts, ip, asn, ua, ja3]
+        self.tls_fp = defaultdict(list)         # ip -> [(ts, ja3)]
+        self.themed = {}
+        self.themed_seen = set()
         self.profiles = {}
         self.cookies = defaultdict(lambda: {"ips": set(), "sessions": 0,
                                             "first": None, "last": None,
@@ -179,6 +295,66 @@ class AnglerfishAnalyzer(object):
             p.asn = str(record.get("asn"))
             p.asn_org = record.get("asn_org") or ""
 
+    def _ioc(self, ip, ts, what):
+        if ip not in self.ioc_ips:
+            return
+        entry = self.ioc_hits.setdefault(ip, {"count": 0, "first": ts, "last": ts,
+                                              "what": Counter()})
+        entry["count"] += 1
+        entry["first"] = min(entry["first"], ts)
+        entry["last"] = max(entry["last"], ts)
+        entry["what"][what or "connection"] += 1
+
+    def _shell_command(self, ip, at, cmd):
+        self.shell_cmds[ip].append((at, cmd or ""))
+
+    def _bait_read(self, ip, at, path):
+        if self.bait_creds and path in self.bait_paths:
+            self.bait_reads.append((at, ip, path))
+
+    def _bait_use(self, ip, ts, service, username, password, sid):
+        if not self.bait_creds:
+            return
+        user = _clean(username)
+        pw = _clean(password)
+        for bait_user, bait_pw in self.bait_creds:
+            if (bait_user and bait_user in user) or (bait_pw and pw == bait_pw):
+                if not self._once("baituse:%s:%s" % (user, pw), sid):
+                    return
+                self.bait_uses[(ip, int(ts), user, pw)] = (ts, ip, service, bait_user or "bait")
+                return
+
+    def _themed_login(self, ip, ts, service, username, password, tags, sid=None):
+        if not any(str(t).endswith(THEMED_TAG_SUFFIX) for t in tags or []):
+            return
+        # The session record is stamped with its start, the auth event with the
+        # attempt itself, so pair them by session id when there is one.
+        key = (sid or ip, None if sid else int(ts), _clean(username), _clean(password))
+        if key in self.themed_seen:
+            return          # the same attempt is recorded in events and sessions
+        self.themed_seen.add(key)
+        entry = self.themed.setdefault(ip, {"count": 0, "first": ts, "last": ts,
+                                            "users": set(), "services": Counter(),
+                                            "samples": []})
+        entry["count"] += 1
+        entry["first"] = min(entry["first"], ts)
+        entry["last"] = max(entry["last"], ts)
+        entry["users"].add(_clean(username)[:60])
+        entry["services"][service or "unknown"] += 1
+        sample = "%s/%s" % (_clean(username)[:40], _clean(password)[:40])
+        if sample not in entry["samples"] and len(entry["samples"]) < 3:
+            entry["samples"].append(sample)
+
+    def _http_observation(self, ip, ts, ua, asn, ja3=""):
+        if not ua:
+            return
+        key = (ip, int(ts), ua)
+        old = self.http_obs.get(key)
+        if old is None:
+            self.http_obs[key] = [ts, ip, str(asn or ""), ua, ja3 or ""]
+        elif ja3 and not old[4]:
+            old[4] = ja3
+
     # ------------------------------------------------------------------
     def add_event(self, e):
         ts = e.get("ts")
@@ -187,6 +363,19 @@ class AnglerfishAnalyzer(object):
         ip = e.get("src_ip")
         if not ip:
             return
+        self._ioc(ip, ts, e.get("service") or e.get("event"))
+        if e.get("tls_ja3"):
+            self.tls_fp[ip].append((ts, e["tls_ja3"]))
+        if e.get("user_agent") is not None:
+            self._http_observation(ip, ts, e.get("user_agent"), e.get("asn"),
+                                   e.get("tls_ja3") or "")
+        if e.get("event") == "http" and e.get("http_status") == 200:
+            self._bait_read(ip, ts, (e.get("http_path") or "").split("?", 1)[0])
+        if e.get("event") == "auth":
+            self._themed_login(ip, ts, e.get("service"), e.get("username"),
+                               e.get("password"), e.get("tags"), e.get("session_id"))
+            self._bait_use(ip, ts, e.get("service") or "unknown", e.get("username"),
+                           e.get("password"), e.get("session_id"))
         self.events_read += 1
         self._note_time(ts)
         p = self._profile(ip)
@@ -224,6 +413,9 @@ class AnglerfishAnalyzer(object):
         sid = s.get("id")
         if not ip:
             return
+        self._ioc(ip, ts, s.get("service") or s.get("protocol"))
+        if s.get("http_user_agent"):
+            self._http_observation(ip, ts, s.get("http_user_agent"), s.get("asn"))
         self.sessions_read += 1
         self._note_time(ts)
         if sid:
@@ -243,6 +435,11 @@ class AnglerfishAnalyzer(object):
                 self._login(ip, cred.get("service") or service, ts,
                             cred.get("username"), cred.get("password"),
                             s.get("auth_ok"), sid)
+                self._bait_use(ip, ts, cred.get("service") or service,
+                               cred.get("username"), cred.get("password"), sid)
+                self._themed_login(ip, ts, cred.get("service") or service,
+                                   cred.get("username"), cred.get("password"),
+                                   s.get("tags"), sid)
                 if len(p.credentials) < 50:
                     p.credentials.append({"service": cred.get("service") or service,
                                           "username": _clean(cred.get("username")),
@@ -278,10 +475,13 @@ class AnglerfishAnalyzer(object):
                     entry["sessions"].add(sid)
                 if ev.get("path"):
                     entry["paths"][ev["path"]] += 1
+                self._shell_command(ip, at, _clean(ev.get("cmd") or ""))
                 if len(p.commands) < 200:
                     p.commands.append({"at": at, "cmd": _clean(ev.get("cmd") or ""),
                                        "path": ev.get("path") or ""})
-            elif kind in LOOT_BAIT_KINDS or (ev.get("path") and LOOT_PATH_RE.search(ev["path"])):
+            if kind in BAIT_READ_KINDS:
+                self._bait_read(ip, at, ev.get("path") or "")
+            if kind in LOOT_BAIT_KINDS or (ev.get("path") and LOOT_PATH_RE.search(ev["path"])):
                 if kind in ("http",) and not (ev.get("path") and LOOT_PATH_RE.search(ev["path"])):
                     continue
                 self._loot(ip, at, ev.get("path") or kind, sid, downloaded=kind in (
@@ -457,8 +657,183 @@ class AnglerfishAnalyzer(object):
                 service=service, attempts=e["attempts"], usernames=len(e["users"]),
                 passwords=len(e["passwords"]), accepted=e["ok"], first_event=e["first"]))
 
+        self._agent_alerts(out)
+        self._evasion_alerts(out)
+        self._handoff_alerts(out)
+        self._proxy_alerts(out)
+        self._themed_alerts(out)
+        self._ioc_alerts(out)
+
         out.sort(key=lambda a: (a["ts"], a["rule"], a["ip"]))
         return out
+
+    # ------------------------------------------------------------------
+    # New rules
+    def _agent_alerts(self, out):
+        for ip, cmds in self.shell_cmds.items():
+            cmds = sorted(cmds, key=lambda c: c[0])
+            if len(cmds) < 2:
+                continue
+            gaps = [cmds[i][0] - cmds[i - 1][0] for i in range(1, len(cmds))]
+            burst = sum(1 for g in gaps if g <= AGENT_BURST_GAP)
+            pauses = sum(1 for g in gaps if AGENT_PAUSE_MIN <= g <= AGENT_PAUSE_MAX)
+            checks = [c for _, c in cmds if AGENT_SANITY_RE.search(c)]
+            paced = (len(cmds) >= AGENT_MIN_COMMANDS and burst >= AGENT_MIN_BURST_GAPS
+                     and pauses >= AGENT_MIN_PAUSES)
+            checked = len(checks) >= AGENT_MIN_CHECKS
+            if not (paced or checked):
+                continue
+            why = []
+            if paced:
+                why.append("%d commands in sub-second bursts separated by %d pauses of "
+                           "%d-%d s" % (len(cmds), pauses, AGENT_PAUSE_MIN, AGENT_PAUSE_MAX))
+            if checked:
+                why.append("%d honeypot sanity checks (%s)" % (
+                    len(checks), "; ".join(dict.fromkeys(checks))[:120]))
+            out.append(self._alert(
+                cmds[-1][0], "HIGH", "SHELL.LLM.AGENT", ip,
+                "fake-shell activity paced like an automated agent: " + ", and ".join(why),
+                commands=len(cmds), burst_gaps=burst, pauses=pauses,
+                sanity_checks=len(checks), first_event=cmds[0][0]))
+
+    def _evasion_alerts(self, out):
+        for ip, cmds in self.shell_cmds.items():
+            hits = []
+            kinds = Counter()
+            for at, cmd in sorted(cmds, key=lambda c: c[0]):
+                for name, pattern in EVASION_PATTERNS:
+                    if pattern.search(cmd):
+                        kinds[name] += 1
+                        hits.append((at, cmd))
+                        break
+            if not hits:
+                continue
+            sample = "; ".join(dict.fromkeys(c for _, c in hits))[:200]
+            out.append(self._alert(
+                hits[-1][0], "HIGH", "SHELL.EVASION", ip,
+                "typed %d fake-shell command%s using evasion tricks (%s): %s"
+                % (len(hits), "" if len(hits) == 1 else "s",
+                   ", ".join("%s %d" % kv for kv in kinds.most_common()), sample),
+                commands=len(hits), tricks=dict(kinds), first_event=hits[0][0],
+                samples=list(dict.fromkeys(c for _, c in hits))[:5]))
+
+    def _handoff_alerts(self, out):
+        if not self.bait_creds or not self.bait_reads:
+            return
+        reads = sorted(self.bait_reads)
+        pairs = {}
+        for ts, ip, service, bait_user in sorted(self.bait_uses.values()):
+            prior = [r for r in reads if r[1] != ip and 0 <= ts - r[0] <= HANDOFF_WINDOW]
+            if not prior:
+                continue
+            read = prior[-1]
+            key = (read[1], ip)
+            if key in pairs:
+                pairs[key]["uses"] += 1
+                pairs[key]["last"] = ts
+                pairs[key]["services"].add(service or "unknown")
+                continue
+            pairs[key] = {"read": read, "first_use": ts, "last": ts, "uses": 1,
+                          "services": {service or "unknown"}, "user": bait_user}
+        for (reader, user_ip), h in pairs.items():
+            delay = h["first_use"] - h["read"][0]
+            services = ", ".join(sorted(h["services"]))
+            common = dict(reader_ip=reader, user_ip=user_ip, bait_path=h["read"][2],
+                          read_at=h["read"][0], first_use=h["first_use"],
+                          delay_seconds=round(delay, 1), uses=h["uses"],
+                          first_event=h["read"][0])
+            out.append(self._alert(
+                h["last"], "CRITICAL", "CRED.BAIT.HANDOFF", user_ip,
+                "tried the planted bait credential (%s) on %s %d time%s, %.0f s after "
+                "%s read the bait file %s"
+                % (h["user"], services, h["uses"], "" if h["uses"] == 1 else "s",
+                   delay, reader, h["read"][2]),
+                role="used", **common))
+            out.append(self._alert(
+                h["last"], "CRITICAL", "CRED.BAIT.HANDOFF", reader,
+                "read the bait file %s, and %.0f s later %s tried the planted bait "
+                "credential (%s) on %s"
+                % (h["read"][2], delay, user_ip, h["user"], services),
+                role="read", **common))
+
+    def _ja3_near(self, ip, ts):
+        fps = self.tls_fp.get(ip)
+        if not fps:
+            return ""
+        best = None
+        for t, ja3 in fps:
+            d = abs(t - ts)
+            if d <= PROXY_JA3_SLACK and (best is None or d < best[0]):
+                best = (d, ja3)
+        return best[1] if best else ""
+
+    def _proxy_alerts(self, out):
+        groups = defaultdict(list)
+        for ts, ip, asn, ua, ja3 in self.http_obs.values():
+            if not ja3:
+                ja3 = self._ja3_near(ip, ts)
+            groups[(ua, ja3)].append((ts, ip, asn))
+        flagged = {}   # ip -> info about the strongest wave it joined
+        for (ua, ja3), rows in groups.items():
+            rows.sort()
+            # Largest number of distinct ASNs inside any PROXY_WINDOW span.
+            counts = Counter()
+            left = 0
+            best = (0, None, None)
+            for right, row in enumerate(rows):
+                if row[2]:
+                    counts[row[2]] += 1
+                while rows[left][0] < row[0] - PROXY_WINDOW:
+                    a = rows[left][2]
+                    if a:
+                        counts[a] -= 1
+                        if counts[a] <= 0:
+                            del counts[a]
+                    left += 1
+                if len(counts) > best[0]:
+                    best = (len(counts), left, right)
+            if best[0] < PROXY_MIN_ASNS:
+                continue
+            window = rows[best[1]:best[2] + 1]
+            ips = sorted(set(r[1] for r in window))
+            for ip in ips:
+                mine = [r[0] for r in window if r[1] == ip]
+                info = {"ua": ua, "ja3": ja3, "asns": best[0], "ips": len(ips),
+                        "start": window[0][0], "end": window[-1][0], "last": max(mine),
+                        "members": ips}
+                if ip not in flagged or info["asns"] > flagged[ip]["asns"]:
+                    flagged[ip] = info
+        for ip, info in flagged.items():
+            fp = "JA3 %s" % info["ja3"][:12] if info["ja3"] else "no JA3 logged"
+            out.append(self._alert(
+                info["last"], "HIGH", "PROXY.POOL.ROTATION", ip,
+                "part of a wave sending User-Agent '%s' (%s) from %d addresses in "
+                "%d ASNs within %d minutes"
+                % (info["ua"][:80], fp, info["ips"], info["asns"], PROXY_WINDOW // 60),
+                user_agent=info["ua"][:160], ja3=info["ja3"], asn_count=info["asns"],
+                ip_count=info["ips"], wave_start=info["start"], wave_end=info["end"],
+                first_event=info["start"]))
+
+    def _themed_alerts(self, out):
+        for ip, e in self.themed.items():
+            services = ", ".join(s for s, _ in e["services"].most_common(3))
+            out.append(self._alert(
+                e["last"], "WATCH", "RECON.CT.THEMED", ip,
+                "tried %d login%s on %s with credentials built from the decoy's own "
+                "name (%s)"
+                % (e["count"], "" if e["count"] == 1 else "s", services,
+                   "; ".join(e["samples"])),
+                attempts=e["count"], usernames=len(e["users"]),
+                first_event=e["first"], samples=e["samples"]))
+
+    def _ioc_alerts(self, out):
+        for ip, e in self.ioc_hits.items():
+            what = ", ".join("%s %d" % kv for kv in e["what"].most_common(4))
+            out.append(self._alert(
+                e["last"], "HIGH", "INFRA.KNOWN.CLUSTER", ip,
+                "activity from an address on the known-infrastructure IOC list: "
+                "%d record%s (%s)" % (e["count"], "" if e["count"] == 1 else "s", what),
+                count=e["count"], first_event=e["first"]))
 
     def _alert(self, ts, level, rule, ip, message, **extra):
         p = self.profiles.get(ip)

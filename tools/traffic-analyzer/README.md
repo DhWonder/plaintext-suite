@@ -388,9 +388,25 @@ per address, so memory stays bounded on very large captures.
 ## Anglerfish logs as a SIEM source
 
 `python3 traffic_analyzer.py anglerfish <log-dir>` reads Anglerfish honeypot JSONL
-logs and applies five correlation rules: `SESSION.COOKIE.REUSE`,
-`SHELL.INTERACTIVE.BAIT`, `RECON.LOOT.CHAIN`, `BRUTE.CRED.SPRAY` and
-`SSRF.IMDS.PROBE`. The alerts are saved for the browser UI and can be written as a
+logs and applies eleven correlation rules: `SESSION.COOKIE.REUSE`,
+`SHELL.INTERACTIVE.BAIT`, `RECON.LOOT.CHAIN`, `BRUTE.CRED.SPRAY`,
+`SSRF.IMDS.PROBE`, `SHELL.LLM.AGENT`, `CRED.BAIT.HANDOFF`,
+`PROXY.POOL.ROTATION`, `SHELL.EVASION`, `RECON.CT.THEMED` and
+`INFRA.KNOWN.CLUSTER`.
+
+`SHELL.LLM.AGENT` flags fake-shell sessions whose commands arrive in sub-second
+bursts separated by 15-90 s pauses, or that run honeypot sanity checks such as
+reading an obviously missing path. `CRED.BAIT.HANDOFF` fires when one address
+reads a planted bait file and a different address tries the bait credential
+within 30 minutes; the bait values are deployment specific and are read from
+`~/.config/traffic-analyzer/anglerfish-detect.json` (or
+`ANGLERFISH_DETECT_CONFIG`), so the rule stays off without that file.
+`PROXY.POOL.ROTATION` flags one User-Agent and JA3 seen from 15 or more ASNs
+within 30 minutes. `SHELL.EVASION` catches `${IFS}`, `?` globs inside paths,
+base64 decoded into a shell, and hex or octal escapes. `RECON.CT.THEMED` picks
+up login attempts tagged `*_themed_creds`, whose credentials are built from the
+decoy's own name. `INFRA.KNOWN.CLUSTER` flags any activity from an address in
+`trafficanalyzer/data/ioc_contabo_artex.txt` (or `ANGLERFISH_IOC_FILE`). The alerts are saved for the browser UI and can be written as a
 log and JSONL for Loki. The companion pipeline that stores, tags and dashboards
 those logs (Grafana, Loki and Promtail) lives in the anglerfish repo:
 [anglerfish/siem](https://github.com/DhWonder/anglerfish/tree/main/siem).

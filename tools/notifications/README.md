@@ -17,6 +17,7 @@ read, and an email that says at the bottom exactly why it arrived.
 | **domain-checker** | a domain can be forged: SPF or DMARC missing, weak or broken |
 | **backup-checker** | the backup has stopped running, has shrunk, or a restore drill failed |
 | **system-checker** | the look-over of a machine found something worth attention, through the `plain-check-notify.sh` wrapper |
+| **exposure-checker** | a door on this machine is newly reachable, through the `plain-expose-notify.sh` wrapper |
 
 Each of them takes `--notify`. Without it nothing is sent, whatever is in the
 settings file.
@@ -48,8 +49,8 @@ python3 traffic_analyzer.py notify show      # what is configured, minus the pas
 python3 traffic_analyzer.py notify test      # sends a test email and says what happened
 ```
 
-`decoy_house.py notify`, `email_checker.py notify`, `domain_checker.py notify`
-and `sh backup-witness.sh notify` all do the same thing. Use whichever tool you
+`decoy_house.py notify`, `email_checker.py notify`, `domain_checker.py notify`,
+`sh backup-witness.sh notify` and `sh plain-expose-notify.sh notify` all do the same thing. Use whichever tool you
 have open.
 
 Then edit the file:

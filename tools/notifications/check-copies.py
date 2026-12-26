@@ -33,6 +33,7 @@ COPIES = [
     "../domain-checker/notify.py",
     "../backup-checker/notify.py",
     "../system-checker/notify.py",
+    "../exposure-checker/notify.py",
 ]
 
 

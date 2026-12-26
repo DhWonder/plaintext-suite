@@ -112,7 +112,9 @@ do_check() {
     # 3. Compare total size with the last time we looked.
     #    A backup that suddenly shrinks is a classic sign of trouble.
     mkdir -p "$STATE_DIR"
-    state_file="$STATE_DIR/$(printf '%s' "$backup" | tr '/ ' '__').size"
+    # Hash the path. Turning / and space into _ collides: /foo/bar and
+    # /foo_bar would share one state file and compare the wrong sizes.
+    state_file="$STATE_DIR/$(printf '%s' "$backup" | sha256sum | cut -d' ' -f1).size"
     size_now=$(du -sk "$backup" | cut -f1)
     say "  Total size:             $((size_now / 1024)) MB"
 
@@ -150,6 +152,10 @@ do_check() {
 do_drill() {
     backup="$1"
     original="$2"
+    # A trailing slash makes "$backup"/ a double slash, so the relative
+    # path never matches and the drill says the file is missing.
+    backup="${backup%/}"
+    original="${original%/}"
     SUBJECT_OF="$backup"
 
     [ -d "$backup" ]   || fail "backup folder '$backup' not found."

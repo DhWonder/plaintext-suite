@@ -41,9 +41,10 @@ It prints a short human-readable report and ends with a verdict. No configuratio
 files, no installation — it's one script. (One optional extra: `--notify` emails
 you the report, and that does need settings, below.)
 
-If you want it to watch your backups automatically, run the `check` from cron and
-you'll only hear from it when something needs attention (it exits silently-successful
-when all is well, which cron treats as "nothing to report"):
+If you want it to watch your backups automatically, run the `check` from cron.
+A healthy check is not silent: it always prints a verdict, including when the
+backup looks alive, and exits 0. A warning exits non-zero, which is what the
+`||` below notices:
 
 ```
 0 9 * * * sh /path/to/backup-witness.sh check /mnt/backup-drive/office-backup || echo "backup needs a look"

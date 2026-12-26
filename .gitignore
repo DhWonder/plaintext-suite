@@ -39,4 +39,27 @@ tools/traffic-analyzer/tests/captures/
 
 # Test fixtures, rebuilt by tests/make_test_emails.py
 fixtures/
-tools/decoy-house/
+
+# Archives, backups and scratch copies
+*.tgz
+*.tar.gz
+*.zip
+*.bak
+*.bak*
+*.orig
+*~
+
+# Logs and recorded output
+*.jsonl
+*.sqlite
+*.sqlite3
+logs/
+
+# Secrets
+.env
+.env.*
+
+# C build outputs
+plain-link
+plain-expose
+a.out

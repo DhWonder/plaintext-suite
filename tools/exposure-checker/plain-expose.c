@@ -967,9 +967,16 @@ static void load_local_addresses(void)
              * local link and goes no further than the nearest switch. */
             if (scope == 0x10)
                 add_local(text, fam, A_LOOPBACK);
-            else if (scope == 0)
-                add_local(text, fam, A_PUBLIC);
-            else
+            else if (scope == 0) {
+                /* fc00::/7 is unique local. The kernel still reports
+                 * scope 0 for it; addr_scope() already treats fc/fd as
+                 * private, and this must do the same before calling it
+                 * public. */
+                if (b[0] == 0xfc || b[0] == 0xfd)
+                    add_local(text, fam, A_PRIVATE);
+                else
+                    add_local(text, fam, A_PUBLIC);
+            } else
                 add_local(text, fam, A_PRIVATE);
         }
         fclose(fp);

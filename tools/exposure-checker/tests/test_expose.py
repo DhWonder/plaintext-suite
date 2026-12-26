@@ -390,6 +390,21 @@ def main():
     failures += check("an option it does not understand is refused, not ignored",
                       proc.returncode == 3)
 
+    # Unique local (fc00::/7) is scope 0 in /proc, and must not be called public.
+    print("\nUnique local IPv6 is not the internet")
+    m = Fake()
+    m.addresses(["127.0.0.1"], [("fd12:3456::1", 0x00), ("fc00::1", 0x00)])
+    sock = m.listen("tcp", "0.0.0.0", 22, uid=0)
+    m.process(702, "sshd", "/usr/sbin/sshd", [sock])
+    out, code = m.run()
+    out = squash(out)
+    failures += check("a unique-local address is not called public",
+                      "fd12:3456::1" in out and "fc00::1" in out
+                      and "reachable from the internet" not in out)
+    failures += check("unique-local addresses do not make the machine internet facing",
+                      "one of those is the internet" not in out)
+    m.clean()
+
     print()
     if failures:
         print("%d checks failed." % failures)

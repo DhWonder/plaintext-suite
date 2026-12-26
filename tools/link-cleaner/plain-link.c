@@ -318,8 +318,37 @@ static int split(const char *text, struct url *u)
     memcpy(u->host, host_start, len);
     u->host[len] = '\0';
 
+    /* userinfo and :port are not part of the name host_is() matches.
+     * https://www.youtube.com:443/ still has to match youtube.com.
+     * The pasted text, port included, stays in `before`. */
+    {
+        char *at;
+        char *colon;
+        char *scan;
+        int is_port;
+
+        at = strrchr(u->host, '@');
+        if (at != NULL)
+            memmove(u->host, at + 1, strlen(at + 1) + 1);
+
+        if (u->host[0] != '[') {
+            colon = strrchr(u->host, ':');
+            if (colon != NULL && colon[1] != '\0') {
+                is_port = 1;
+                for (scan = colon + 1; *scan != '\0'; scan++) {
+                    if (!isdigit((unsigned char)*scan)) {
+                        is_port = 0;
+                        break;
+                    }
+                }
+                if (is_port)
+                    *colon = '\0';
+            }
+        }
+    }
+
     /* A host with no dot in it is not a host anybody is sending links to. */
-    if (strchr(u->host, '.') == NULL)
+    if (u->host[0] == '\0' || strchr(u->host, '.') == NULL)
         return 0;
 
     hash = strchr(text, '#');

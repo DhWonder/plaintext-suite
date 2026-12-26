@@ -93,6 +93,10 @@ def main():
         cleaned("https://www.youtube.com/watch?v=abc&si=xyz&t=42")
         == "https://www.youtube.com/watch?v=abc&t=42")
     failures += check(
+        "a youtube.com:443 URL keeps t and drops si",
+        cleaned("https://www.youtube.com:443/watch?v=abc&si=xyz&t=42")
+        == "https://www.youtube.com:443/watch?v=abc&t=42")
+    failures += check(
         "\"t\" on x.com is a tracking token and must not",
         cleaned("https://x.com/who/status/1?s=20&t=xyz")
         == "https://x.com/who/status/1")

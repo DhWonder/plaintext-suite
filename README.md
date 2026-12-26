@@ -1,5 +1,6 @@
 # plaintext-suite
 
+[![CI](https://github.com/DhWonder/plaintext-suite/actions/workflows/ci.yml/badge.svg)](https://github.com/DhWonder/plaintext-suite/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
 
@@ -16,7 +17,7 @@ limitations written down.
 
 | Tool | Language | What it does |
 |------|----------|--------------|
-| [traffic-analyzer](tools/traffic-analyzer) | Python | Reads a network capture and works out who is flooding you, how, and what to change. Includes a packet browser with Wireshark style filters, for when the question is "show me the actual packet". |
+| [traffic-analyzer](tools/traffic-analyzer) | Python | A lightweight SIEM detection engine as well as a packet tool. Its Anglerfish connector reads honeypot JSONL logs and raises alerts from five correlation rules: `SESSION.COOKIE.REUSE`, `SHELL.INTERACTIVE.BAIT`, `RECON.LOOT.CHAIN`, `BRUTE.CRED.SPRAY` and `SSRF.IMDS.PROBE`. It still reads captures and live traffic, and includes a packet browser with Wireshark style filters and a browser UI. |
 | [email-checker](tools/email-checker) | Python | Is this email a scam, is the attachment safe to open, where do its links actually go, can the sender's domain be forged, and has this password or address been leaked? One verdict, and the message never leaves your machine. |
 | [domain-checker](tools/domain-checker) | Python | Can a criminal send email pretending to be this business? Checks SPF, DMARC, and probes a list of common DKIM selectors. See also [spoof-proof](https://github.com/DhWonder/redline-suite/tree/main/tools/spoof-proof), the red-team demo companion. |
 | [backup-checker](tools/backup-checker) | shell | Verifies backups actually ran, and that they can actually restore. |
@@ -31,9 +32,13 @@ until you set it up and ask for it, it goes through your own mail server, and
 [`tools/notifications`](tools/notifications) says exactly what ends up in the
 message. That is the only part of the suite that sends anything anywhere.
 
-Start with **traffic-analyzer**. It parses capture files by hand, tells a SYN flood
-apart from a port scan, spots reflection attacks, and finishes with recommendations
-you can act on.
+Start with **traffic-analyzer** and the SIEM pipeline it feeds. The connector reads
+the Anglerfish honeypot's logs and turns them into alerts you can follow in the
+browser UI. The pipeline and a worked example, a case study that follows two
+hands-on sessions back to shared infrastructure, live in the anglerfish repo:
+[anglerfish/siem](https://github.com/DhWonder/anglerfish/tree/main/siem).
+
+![traffic-analyzer browser UI showing Anglerfish SIEM alerts](docs/traffic-analyzer-ui.png)
 
 ## Two rules the newer work follows
 
@@ -57,7 +62,9 @@ Two bigger projects that started here now live on their own:
 [anglerfish](https://github.com/DhWonder/anglerfish), a deception honeypot that looks
 like a small organisation's exposed file server, and
 [tun-vpn](https://github.com/DhWonder/tun-vpn), a working VPN in C89 with an encrypted
-UDP tunnel.
+UDP tunnel. The SIEM pipeline for Anglerfish logs (Grafana, Loki and Promtail) and
+its case study live there too, in
+[anglerfish/siem](https://github.com/DhWonder/anglerfish/tree/main/siem).
 
 ## Running them
 

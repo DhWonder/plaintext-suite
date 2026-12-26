@@ -12,7 +12,7 @@ Linux machine either has or can get in one command.
 
 | Tool | Answers |
 |---|---|
-| **traffic-analyzer** | Is somebody attacking this network, and are my sites up with valid certificates? Reads captures, watches a card live, checks websites. |
+| **traffic-analyzer** | Is somebody attacking this network, and are my sites up with valid certificates? Reads captures, watches a card live, checks websites. Also a lightweight SIEM detection engine: reads Anglerfish honeypot logs and raises alerts from five correlation rules (cookie reuse across addresses, fake-shell activity, loot and recon chains, credential sprays, cloud metadata probes). The Grafana/Loki pipeline around it is in [anglerfish/siem](https://github.com/DhWonder/anglerfish/tree/main/siem). |
 | **email-checker** | Somebody forwards you a message and asks "is this real?". Is the wording a scam, is the attachment safe to open, can the sender's domain be forged, and separately, is this password weak or this address already in a breach? Everything `accounts-checker` and `file-checker` used to answer, in one verdict. Reads `.eml` through to Outlook `.msg`, and the message never leaves the machine. |
 | **domain-checker** | Could somebody send email pretending to be this business? Checks SPF, DMARC, and probes a list of common DKIM selectors (reporting a clean sweep honestly as "none of these", since a custom selector can't be derived). See also [spoof-proof](https://github.com/DhWonder/redline-suite/tree/main/tools/spoof-proof), the red-team demo companion. |
 | **backup-checker** | Did the backup run, and would a restore actually work? Includes a drill that pulls a real file back. |

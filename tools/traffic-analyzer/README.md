@@ -385,6 +385,16 @@ scored high and named C2.BEACON.PERIODIC, for example "checked in to port 443 ev
 and the command line use the same test. Only the most recent check-in times are kept
 per address, so memory stays bounded on very large captures.
 
+## Anglerfish logs as a SIEM source
+
+`python3 traffic_analyzer.py anglerfish <log-dir>` reads Anglerfish honeypot JSONL
+logs and applies five correlation rules: `SESSION.COOKIE.REUSE`,
+`SHELL.INTERACTIVE.BAIT`, `RECON.LOOT.CHAIN`, `BRUTE.CRED.SPRAY` and
+`SSRF.IMDS.PROBE`. The alerts are saved for the browser UI and can be written as a
+log and JSONL for Loki. The companion pipeline that stores, tags and dashboards
+those logs (Grafana, Loki and Promtail) lives in the anglerfish repo:
+[anglerfish/siem](https://github.com/DhWonder/anglerfish/tree/main/siem).
+
 ## Running live capture as a service
 
 deploy/traffic-analyzer.service runs live capture all the time and appends alerts to
